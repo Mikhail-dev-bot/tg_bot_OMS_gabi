@@ -1,19 +1,22 @@
-"""Сценарий клиента: прайс, оформление заказа, мои заказы."""
+"""Сценарий клиента: прайс, акции, оформление заказа, чек предоплаты, мои заказы."""
+import os
+import re
+import time
 from datetime import date
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, FSInputFile, Message, ReplyKeyboardRemove
+from aiogram.types import CallbackQuery, FSInputFile, Message
 
-import catalog
 import config
 import db
 import notify
 import ui
 import utils
+from tgutil import msg, render, safe_answer
 
 router = Router()
 
@@ -28,38 +31,49 @@ class OrderFSM(StatesGroup):
     confirm = State()
 
 
+class ReceiptFSM(StatesGroup):
+    waiting = State()
+
+
 # ---------- общие помощники ----------
 
-def _is_supplier(user_id: int) -> bool:
-    return user_id in config.SUPPLIER_IDS
-
-
-def _msg(target: Message | CallbackQuery) -> Message:
-    return target.message if isinstance(target, CallbackQuery) else target
-
-
-async def render(target: Message | CallbackQuery, text: str, kb=None) -> None:
-    """Для кнопки правит текущее сообщение, для текста присылает новое."""
-    if isinstance(target, CallbackQuery):
-        try:
-            await target.message.edit_text(text, reply_markup=kb)
-        except TelegramBadRequest as e:
-            if "message is not modified" not in str(e):
-                await target.message.answer(text, reply_markup=kb)
-    else:
-        await target.answer(text, reply_markup=kb)
+def _promos_block() -> str:
+    promos = db.active_promos()
+    if not promos:
+        return ""
+    return "\n\n" + "\n\n".join(utils.promo_text(p) for p in promos)
 
 
 async def _error(message: Message, text: str) -> None:
     await message.answer("⚠️ " + text)
 
 
-# ---------- меню, прайс ----------
+def _clean_cart(cart: dict) -> tuple[dict, int]:
+    """Убирает из корзины товары, которых больше нет или которые скрыты."""
+    clean = {}
+    for key, qty in cart.items():
+        p = db.get_product(int(key))
+        if p and p["active"]:
+            clean[key] = qty
+    return clean, len(cart) - len(clean)
+
+
+def _cart_items(cart: dict) -> list[list]:
+    items = []
+    for key, qty in cart.items():
+        p = db.get_product(int(key))
+        if p and p["active"]:
+            items.append([p["name"], qty, p["price"]])
+    return items
+
+
+# ---------- меню, прайс, акции ----------
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
-    is_sup = _is_supplier(message.from_user.id)
+    uid = message.from_user.id
+    db.touch_user(uid)
     text = (
         "Здравствуйте! 👋\n"
         "Здесь можно посмотреть прайс и оформить заказ.\n\n"
@@ -67,22 +81,43 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         f"{ui.BTN_PRICE}: посмотреть цены\n"
         f"{ui.BTN_MY}: ваши заказы"
     )
-    if is_sup:
-        text += f"\n\nВы вошли как поставщик.\n{ui.BTN_ORDERS}: активные заказы\n{ui.BTN_ARCHIVE}: все заказы"
-    await message.answer(text, reply_markup=ui.main_menu(is_sup))
+    if uid in config.STAFF_IDS:
+        text += f"\n\nВы вошли как {'администратор' if uid in config.ADMIN_IDS else 'поставщик'}."
+    text += _promos_block()
+    await message.answer(text, reply_markup=ui.main_menu(uid))
 
 
 @router.message(F.text == ui.BTN_PRICE)
-async def show_price(message: Message) -> None:
-    if config.PRICE_IMAGE.exists():
+async def show_price(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    # картинка: загруженная поставщиком или исходная из проекта
+    sent = False
+    file_id = db.get_setting("price_photo")
+    if file_id:
+        try:
+            await message.answer_photo(file_id, caption="Прайс")
+            sent = True
+        except TelegramAPIError:
+            sent = False
+    if not sent and config.PRICE_IMAGE.exists():
         await message.answer_photo(FSInputFile(config.PRICE_IMAGE), caption="Прайс")
-    else:
-        lines = [f"• {i['name']}: {utils.money(i['price'])}" for i in catalog.ITEMS]
-        await message.answer("Прайс:\n" + "\n".join(lines))
+    # текст всегда: актуальные цены из базы + действующие акции
+    await message.answer(
+        utils.price_list_text() + _promos_block(), reply_markup=ui.main_menu(message.from_user.id)
+    )
+
+
+@router.message(F.text == ui.BTN_PROMO)
+async def show_promos(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    promos = db.active_promos()
+    text = "\n\n".join(utils.promo_text(p) for p in promos) if promos else "Сейчас акций нет."
+    await message.answer(text, reply_markup=ui.main_menu(message.from_user.id))
 
 
 @router.message(F.text == ui.BTN_MY)
-async def my_orders(message: Message) -> None:
+async def my_orders(message: Message, state: FSMContext) -> None:
+    await state.clear()
     await show_my_orders(message, message.from_user.id)
 
 
@@ -90,9 +125,14 @@ async def my_orders(message: Message) -> None:
 
 async def show_cart(target: Message | CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
-    cart, editing = data.get("cart", {}), data.get("editing", False)
+    cart, removed = _clean_cart(data.get("cart", {}))
+    if removed:
+        await state.update_data(cart=cart)
     await state.set_state(OrderFSM.browsing)
-    await render(target, ui.cart_text(cart, editing), ui.cart_kb(cart, editing))
+    text = ui.cart_text(cart)
+    if removed:
+        text = "⚠️ Некоторые товары больше недоступны и убраны из корзины.\n\n" + text
+    await render(target, text, ui.cart_kb(cart, data.get("editing", False)))
 
 
 @router.message(F.text == ui.BTN_ORDER)
@@ -104,50 +144,54 @@ async def start_order(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("item:"))
 async def pick_item(cb: CallbackQuery, state: FSMContext) -> None:
-    idx = int(cb.data.split(":")[1])
+    pid = int(cb.data.split(":")[1])
+    p = db.get_product(pid)
+    if not p or not p["active"]:
+        await safe_answer(cb, "Этот товар больше недоступен", show_alert=True)
+        await show_cart(cb, state)
+        return
     cart = (await state.get_data()).get("cart", {})
-    qty = cart.get(str(idx), 1)
-    await state.update_data(cur_item=idx, cur_qty=qty)
+    qty = cart.get(str(pid), 1)
+    await state.update_data(cur_item=pid, cur_qty=qty)
     await state.set_state(OrderFSM.browsing)
-    await render(cb, ui.qty_text(idx, qty), ui.qty_kb(qty))
-    await cb.answer()
+    await safe_answer(cb)
+    await render(cb, ui.qty_text(p, qty), ui.qty_kb(qty))
 
 
 @router.callback_query(F.data.in_({"qty:inc", "qty:dec"}))
 async def change_qty(cb: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
-    idx = data.get("cur_item")
-    if idx is None:
-        await cb.answer("Откройте меню заказа заново", show_alert=True)
+    p = db.get_product(data["cur_item"]) if data.get("cur_item") is not None else None
+    if not p:
+        await safe_answer(cb, "Откройте меню заказа заново", show_alert=True)
         return
     qty = data.get("cur_qty", 1)
     qty = min(qty + 1, config.MAX_QTY) if cb.data == "qty:inc" else max(qty - 1, 1)
     await state.update_data(cur_qty=qty)
-    await render(cb, ui.qty_text(idx, qty), ui.qty_kb(qty))
-    await cb.answer()
+    await safe_answer(cb)
+    await render(cb, ui.qty_text(p, qty), ui.qty_kb(qty))
 
 
 @router.callback_query(F.data == "qty:noop")
 async def qty_noop(cb: CallbackQuery) -> None:
-    await cb.answer()
+    await safe_answer(cb)
 
 
 @router.callback_query(F.data == "qty:input")
 async def qty_input_start(cb: CallbackQuery, state: FSMContext) -> None:
-    idx = (await state.get_data()).get("cur_item")
-    if idx is None:
-        await cb.answer("Откройте меню заказа заново", show_alert=True)
+    p = None
+    pid = (await state.get_data()).get("cur_item")
+    if pid is not None:
+        p = db.get_product(pid)
+    if not p:
+        await safe_answer(cb, "Откройте меню заказа заново", show_alert=True)
         return
     await state.set_state(OrderFSM.qty_input)
-    await render(
-        cb,
-        f"{catalog.ITEMS[idx]['name']}\n\nНапишите количество числом (от 1 до {config.MAX_QTY}):",
-        ui.qty_input_kb(),
-    )
-    await cb.answer()
+    await safe_answer(cb)
+    await render(cb, f"{p['name']}\n\nНапишите количество числом (от 1 до {config.MAX_QTY}):", ui.qty_input_kb())
 
 
-@router.message(OrderFSM.qty_input, F.text)
+@router.message(OrderFSM.qty_input, ui.TEXT_INPUT)
 async def qty_input_done(message: Message, state: FSMContext) -> None:
     try:
         qty = utils.parse_qty(message.text)
@@ -164,21 +208,21 @@ async def qty_input_done(message: Message, state: FSMContext) -> None:
 @router.callback_query(F.data == "qty:add")
 async def qty_add(cb: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
-    idx = data.get("cur_item")
-    if idx is None:
-        await cb.answer("Откройте меню заказа заново", show_alert=True)
+    pid = data.get("cur_item")
+    if pid is None:
+        await safe_answer(cb, "Откройте меню заказа заново", show_alert=True)
         return
     cart = dict(data.get("cart", {}))
-    cart[str(idx)] = data.get("cur_qty", 1)
+    cart[str(pid)] = data.get("cur_qty", 1)
     await state.update_data(cart=cart)
+    await safe_answer(cb, "Добавлено ✅")
     await show_cart(cb, state)
-    await cb.answer("Добавлено ✅")
 
 
 @router.callback_query(F.data == "qty:back")
 async def qty_back(cb: CallbackQuery, state: FSMContext) -> None:
+    await safe_answer(cb)
     await show_cart(cb, state)
-    await cb.answer()
 
 
 @router.callback_query(F.data.startswith("cartdel:"))
@@ -187,31 +231,36 @@ async def cart_del(cb: CallbackQuery, state: FSMContext) -> None:
     cart = dict((await state.get_data()).get("cart", {}))
     cart.pop(key, None)
     await state.update_data(cart=cart)
+    await safe_answer(cb)
     await show_cart(cb, state)
-    await cb.answer()
 
 
 @router.callback_query(F.data == "cart:clear")
 async def cart_clear(cb: CallbackQuery, state: FSMContext) -> None:
     await state.update_data(cart={})
+    await safe_answer(cb, "Корзина очищена")
     await show_cart(cb, state)
-    await cb.answer("Корзина очищена")
 
 
 @router.callback_query(F.data == "cart:next")
 async def cart_next(cb: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
-    if not data.get("cart"):
-        await cb.answer("Корзина пуста", show_alert=True)
+    cart, removed = _clean_cart(data.get("cart", {}))
+    if not cart:
+        await state.update_data(cart=cart)
+        await safe_answer(cb, "Корзина пуста", show_alert=True)
+        if removed:
+            await show_cart(cb, state)
         return
-    await cb.answer()
+    await state.update_data(cart=cart)
+    await safe_answer(cb)
     if data.get("editing"):
         await show_confirm(cb, state)
     else:
         await ask_date(cb, state)
 
 
-# ---------- дата и время ----------
+# ---------- дата ----------
 
 async def ask_date(target: Message | CallbackQuery, state: FSMContext) -> None:
     await state.set_state(OrderFSM.date)
@@ -224,52 +273,85 @@ async def ask_date(target: Message | CallbackQuery, state: FSMContext) -> None:
     )
 
 
-async def _set_date(target: Message | CallbackQuery, state: FSMContext, d: date) -> None:
-    await state.update_data(date=d.isoformat())
-    await state.set_state(OrderFSM.time)
-    await render(
-        target,
-        f"Дата: {d:%d.%m.%Y}\n\n🕒 Напишите время получения в формате ЧЧ:ММ, например 14:30",
-    )
-
-
 @router.callback_query(F.data.startswith("date:"))
 async def pick_date(cb: CallbackQuery, state: FSMContext) -> None:
     try:
         d = date.fromisoformat(cb.data.split(":", 1)[1])
     except ValueError:
-        await cb.answer()
+        await safe_answer(cb)
         return
     if d < utils.min_date():
-        await cb.answer("Эта дата уже недоступна, выберите другую", show_alert=True)
+        await safe_answer(cb, "Эта дата уже недоступна, выберите другую", show_alert=True)
         await ask_date(cb, state)
         return
-    await cb.answer()
-    await _set_date(cb, state, d)
+    await safe_answer(cb)
+    await state.update_data(date=d.isoformat())
+    await ask_time(cb, state)
 
 
-@router.message(OrderFSM.date, F.text)
+@router.message(OrderFSM.date, ui.TEXT_INPUT)
 async def type_date(message: Message, state: FSMContext) -> None:
     try:
         d = utils.parse_date(message.text)
     except utils.InputError as e:
         await _error(message, str(e))
         return
-    await _set_date(message, state, d)
+    await state.update_data(date=d.isoformat())
+    await ask_time(message, state)
 
 
-@router.message(OrderFSM.time, F.text)
+# ---------- время: часы и минуты кнопками, можно и написать ЧЧ:ММ ----------
+
+async def ask_time(target: Message | CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(OrderFSM.time)
+    d = date.fromisoformat((await state.get_data())["date"])
+    await render(
+        target,
+        f"Дата: {d:%d.%m.%Y}\n\n🕒 Выберите час получения кнопкой или напишите время (ЧЧ:ММ), например 14:30",
+        ui.hours_kb(),
+    )
+
+
+@router.callback_query(F.data.startswith("th:"))
+async def pick_hour(cb: CallbackQuery, state: FSMContext) -> None:
+    await safe_answer(cb)
+    val = cb.data.split(":", 1)[1]
+    if val == "back":
+        await ask_time(cb, state)
+        return
+    hour = int(val)
+    await render(cb, f"🕒 Выбран час {hour:02d}. Теперь минуты:", ui.minutes_kb(hour))
+
+
+@router.callback_query(F.data.startswith("tm:"))
+async def pick_minutes(cb: CallbackQuery, state: FSMContext) -> None:
+    try:
+        t = utils.parse_time(cb.data[3:])
+    except utils.InputError:
+        await safe_answer(cb)
+        return
+    await safe_answer(cb)
+    await _set_time(cb, state, t)
+
+
+@router.message(OrderFSM.time, ui.TEXT_INPUT)
 async def type_time(message: Message, state: FSMContext) -> None:
     try:
         t = utils.parse_time(message.text)
     except utils.InputError as e:
         await _error(message, str(e))
         return
+    await _set_time(message, state, t)
+
+
+async def _set_time(target: Message | CallbackQuery, state: FSMContext, t: str) -> None:
     await state.update_data(time=t)
     if (await state.get_data()).get("editing"):
-        await show_confirm(message, state)
-    else:
-        await ask_name(message, state)
+        await show_confirm(target, state)
+        return
+    if isinstance(target, CallbackQuery):
+        await render(target, f"🕒 Время получения: {t} ✅")
+    await ask_name(target, state)
 
 
 # ---------- ФИО и телефон ----------
@@ -278,13 +360,13 @@ async def ask_name(target: Message | CallbackQuery, state: FSMContext) -> None:
     await state.set_state(OrderFSM.name)
     saved = db.get_user(target.from_user.id)
     saved_name = saved["full_name"] if saved and saved["full_name"] else None
-    await _msg(target).answer(
+    await msg(target).answer(
         "👤 Напишите фамилию и имя, например: Иванов Иван",
         reply_markup=ui.single_reply(saved_name) if saved_name else None,
     )
 
 
-@router.message(OrderFSM.name, F.text)
+@router.message(OrderFSM.name, ui.TEXT_INPUT)
 async def type_name(message: Message, state: FSMContext) -> None:
     try:
         name = utils.parse_name(message.text)
@@ -293,7 +375,7 @@ async def type_name(message: Message, state: FSMContext) -> None:
         return
     await state.update_data(name=name)
     if (await state.get_data()).get("editing"):
-        await message.answer("Принято ✅", reply_markup=ui.main_menu(_is_supplier(message.from_user.id)))
+        await message.answer("Принято ✅", reply_markup=ui.main_menu(message.from_user.id))
         await show_confirm(message, state)
     else:
         await ask_phone(message, state)
@@ -303,7 +385,7 @@ async def ask_phone(target: Message | CallbackQuery, state: FSMContext) -> None:
     await state.set_state(OrderFSM.phone)
     saved = db.get_user(target.from_user.id)
     saved_phone = saved["phone"] if saved and saved["phone"] else None
-    await _msg(target).answer(
+    await msg(target).answer(
         "📞 Отправьте номер телефона кнопкой ниже или напишите его, например +7 999 123-45-67",
         reply_markup=ui.phone_reply(saved_phone),
     )
@@ -316,7 +398,7 @@ async def _phone_done(message: Message, state: FSMContext, raw: str) -> None:
         await _error(message, str(e))
         return
     await state.update_data(phone=phone)
-    await message.answer("Принято ✅", reply_markup=ui.main_menu(_is_supplier(message.from_user.id)))
+    await message.answer("Принято ✅", reply_markup=ui.main_menu(message.from_user.id))
     await show_confirm(message, state)
 
 
@@ -325,7 +407,7 @@ async def phone_contact(message: Message, state: FSMContext) -> None:
     await _phone_done(message, state, message.contact.phone_number)
 
 
-@router.message(OrderFSM.phone, F.text)
+@router.message(OrderFSM.phone, ui.TEXT_INPUT)
 async def phone_text(message: Message, state: FSMContext) -> None:
     await _phone_done(message, state, message.text)
 
@@ -333,8 +415,7 @@ async def phone_text(message: Message, state: FSMContext) -> None:
 # ---------- подтверждение ----------
 
 def _summary(data: dict) -> str:
-    cart = data["cart"]
-    items = [(catalog.ITEMS[int(k)]["name"], q, catalog.ITEMS[int(k)]["price"]) for k, q in cart.items()]
+    items = _cart_items(data["cart"])
     total = sum(q * p for _, q, p in items)
     d = date.fromisoformat(data["date"])
     return (
@@ -349,6 +430,9 @@ def _summary(data: dict) -> str:
 
 async def show_confirm(target: Message | CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
+    cart, _ = _clean_cart(data.get("cart", {}))
+    data["cart"] = cart
+    await state.update_data(cart=cart)
     missing = [k for k in ("cart", "date", "time", "name", "phone") if not data.get(k)]
     if missing:
         # не хватает данных: продолжаем с первого незаполненного шага
@@ -369,14 +453,14 @@ async def show_confirm(target: Message | CallbackQuery, state: FSMContext) -> No
 
 @router.callback_query(F.data == "ord:edit")
 async def order_edit(cb: CallbackQuery) -> None:
+    await safe_answer(cb)
     await render(cb, "Что изменить?", ui.edit_kb())
-    await cb.answer()
 
 
 @router.callback_query(F.data.startswith("edit:"))
 async def edit_choice(cb: CallbackQuery, state: FSMContext) -> None:
     what = cb.data.split(":")[1]
-    await cb.answer()
+    await safe_answer(cb)
     if what == "back":
         await show_confirm(cb, state)
         return
@@ -395,18 +479,20 @@ async def edit_choice(cb: CallbackQuery, state: FSMContext) -> None:
 async def order_done(cb: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     if not all(data.get(k) for k in ("cart", "date", "time", "name", "phone")):
-        await cb.answer("Заказ не найден. Нажмите «🛒 Заказ» и оформите заново.", show_alert=True)
+        await safe_answer(cb, "Заказ не найден. Нажмите «🛒 Заказ» и оформите заново.", show_alert=True)
         return
     d = date.fromisoformat(data["date"])
     if d < utils.min_date():
-        await cb.answer("Выбранная дата уже недоступна, выберите новую.", show_alert=True)
+        await safe_answer(cb, "Выбранная дата уже недоступна, выберите новую.", show_alert=True)
         await state.update_data(editing=True)
         await ask_date(cb, state)
         return
+    items = _cart_items(data["cart"])
+    if not items:
+        await safe_answer(cb, "Товары из корзины больше недоступны, соберите заказ заново.", show_alert=True)
+        await show_cart(cb, state)
+        return
 
-    items = [
-        [catalog.ITEMS[int(k)]["name"], q, catalog.ITEMS[int(k)]["price"]] for k, q in data["cart"].items()
-    ]
     total = sum(q * p for _, q, p in items)
     user = cb.from_user
     order_id = db.create_order(
@@ -416,11 +502,96 @@ async def order_done(cb: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
 
     row = db.get_order(order_id)
-    await cb.answer("Заказ оформлен ✅")
-    await render(cb, utils.order_text(row) + "\n\n" + utils.prepay_block(total))
+    await safe_answer(cb, "Заказ оформлен ✅")
+    await render(
+        cb,
+        utils.order_text(row)
+        + "\n\n"
+        + utils.prepay_block(total)
+        + "\n\nПосле оплаты отправьте фото или скриншот чека кнопкой ниже 👇",
+        ui.receipt_kb(order_id),
+    )
     await notify.to_suppliers(
         cb.bot, "🆕 Новый заказ!\n\n" + utils.order_text(row, for_supplier=True), ui.supplier_status_kb(row)
     )
+
+
+# ---------- чек предоплаты ----------
+
+@router.callback_query(F.data.startswith("rcpt:"))
+async def receipt_start(cb: CallbackQuery, state: FSMContext) -> None:
+    part = cb.data.split(":")[1]
+    if part == "cancel":
+        await state.clear()
+        await safe_answer(cb)
+        await render(cb, "Отправка чека отменена. Её можно повторить в «📦 Мои заказы».")
+        return
+    oid = int(part)
+    row = db.get_order(oid)
+    if not row or row["user_id"] != cb.from_user.id:
+        await safe_answer(cb, "Заказ не найден", show_alert=True)
+        return
+    if row["status"] not in ("new", "confirmed"):
+        await safe_answer(cb, "По этому заказу чек уже не нужен", show_alert=True)
+        return
+    await state.clear()
+    await state.set_state(ReceiptFSM.waiting)
+    await state.update_data(receipt_order=oid)
+    await safe_answer(cb)
+    await msg(cb).answer(
+        f"📸 Заказ №{oid}: отправьте фото или скриншот чека об оплате (одним сообщением).",
+        reply_markup=ui.receipt_cancel_kb(),
+    )
+
+
+async def _save_receipt(message: Message, state: FSMContext, file_id: str, ext: str, is_document: bool) -> None:
+    oid = (await state.get_data()).get("receipt_order")
+    row = db.get_order(oid) if oid else None
+    if not row:
+        await state.clear()
+        await message.answer("Заказ не найден. Откройте «📦 Мои заказы» и попробуйте ещё раз.")
+        return
+    # копия файла на постоянном диске (удаляется через RECEIPT_TTL_DAYS дней вместе с записью в базе)
+    path = None
+    try:
+        os.makedirs(config.RECEIPTS_DIR, exist_ok=True)
+        path = os.path.join(config.RECEIPTS_DIR, f"{oid}_{int(time.time())}{ext}")
+        await message.bot.download(file_id, destination=path)
+    except Exception:  # noqa: BLE001 - чек всё равно сохранён по file_id в Telegram
+        path = None
+    db.add_receipt(oid, message.from_user.id, file_id, path)
+    await state.clear()
+    await message.answer(
+        f"✅ Чек по заказу №{oid} получен, спасибо! Поставщик его увидит.",
+        reply_markup=ui.main_menu(message.from_user.id),
+    )
+    caption = (
+        f"📸 Чек по заказу №{oid}\n👤 {row['full_name']}\n📞 {row['phone']}\n"
+        f"Сумма: {utils.money(row['total'])}, предоплата: {utils.money(utils.prepay_amount(row['total']))}"
+    )
+    await notify.file_to_suppliers(message.bot, file_id, caption, is_document)
+
+
+@router.message(ReceiptFSM.waiting, F.photo)
+async def receipt_photo(message: Message, state: FSMContext) -> None:
+    await _save_receipt(message, state, message.photo[-1].file_id, ".jpg", False)
+
+
+@router.message(ReceiptFSM.waiting, F.document)
+async def receipt_document(message: Message, state: FSMContext) -> None:
+    doc = message.document
+    if not (doc.mime_type or "").startswith("image/"):
+        await _error(message, "Пришлите фото или скриншот (картинку).")
+        return
+    ext = os.path.splitext(doc.file_name or "")[1].lower()
+    if not re.fullmatch(r"\.[a-z0-9]{2,5}", ext):
+        ext = ".jpg"
+    await _save_receipt(message, state, doc.file_id, ext, True)
+
+
+@router.message(ReceiptFSM.waiting, ui.TEXT_INPUT)
+async def receipt_wrong(message: Message) -> None:
+    await _error(message, "Нужно фото или скриншот чека. Или нажмите «Отмена» под предыдущим сообщением.")
 
 
 # ---------- мои заказы ----------
@@ -439,13 +610,13 @@ async def my_cancel(cb: CallbackQuery) -> None:
     oid = int(cb.data.split(":")[2])
     row = db.get_order(oid)
     if not row or row["user_id"] != cb.from_user.id:
-        await cb.answer("Заказ не найден", show_alert=True)
+        await safe_answer(cb, "Заказ не найден", show_alert=True)
         return
     if row["status"] != "new":
-        await cb.answer("Этот заказ уже нельзя отменить. Свяжитесь с поставщиком.", show_alert=True)
+        await safe_answer(cb, "Этот заказ уже нельзя отменить. Свяжитесь с поставщиком.", show_alert=True)
         await show_my_orders(cb, cb.from_user.id)
         return
     db.set_status(oid, "cancelled")
-    await cb.answer("Заказ отменён")
+    await safe_answer(cb, "Заказ отменён")
     await show_my_orders(cb, cb.from_user.id)
     await notify.to_suppliers(cb.bot, f"❌ Клиент отменил заказ №{oid}\n\n" + utils.order_text(db.get_order(oid), True))

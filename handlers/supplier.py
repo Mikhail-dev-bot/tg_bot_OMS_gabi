@@ -1,9 +1,11 @@
 """Сценарий поставщика: список заказов, таблица-картинка, смена статусов."""
 import asyncio
+import os
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.fsm.context import FSMContext
+from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, Message
 
 import db
 import notify
@@ -11,6 +13,7 @@ import table_image
 import ui
 import utils
 from filters import IsSupplier
+from tgutil import safe_answer
 
 router = Router()
 router.message.filter(IsSupplier())
@@ -60,12 +63,14 @@ async def send_orders(bot: Bot, chat_id: int, active_only: bool) -> None:
 
 
 @router.message(F.text == ui.BTN_ORDERS)
-async def active_orders(message: Message) -> None:
+async def active_orders(message: Message, state: FSMContext) -> None:
+    await state.clear()
     await send_orders(message.bot, message.chat.id, active_only=True)
 
 
 @router.message(F.text == ui.BTN_ARCHIVE)
-async def all_orders(message: Message) -> None:
+async def all_orders(message: Message, state: FSMContext) -> None:
+    await state.clear()
     await send_orders(message.bot, message.chat.id, active_only=False)
 
 
@@ -75,14 +80,14 @@ async def change_status(cb: CallbackQuery) -> None:
     oid = int(oid_s)
     row = db.get_order(oid)
     if not row:
-        await cb.answer("Заказ не найден", show_alert=True)
+        await safe_answer(cb, "Заказ не найден", show_alert=True)
         return
 
     text_for = lambda r: utils.order_text(r, for_supplier=True)  # noqa: E731
 
     if new not in utils.TRANSITIONS.get(row["status"], ()):
         # другой поставщик уже поменял статус: обновляем сообщение актуальными данными
-        await cb.answer("Статус уже изменён, обновил сообщение", show_alert=True)
+        await safe_answer(cb, "Статус уже изменён, обновил сообщение", show_alert=True)
         try:
             await cb.message.edit_text(text_for(row), reply_markup=ui.supplier_status_kb(row))
         except TelegramBadRequest:
@@ -95,5 +100,25 @@ async def change_status(cb: CallbackQuery) -> None:
         await cb.message.edit_text(text_for(row), reply_markup=ui.supplier_status_kb(row))
     except TelegramBadRequest:
         pass
-    await cb.answer("Готово")
+    await safe_answer(cb, "Готово")
     await notify.to_user(cb.bot, row["user_id"], CLIENT_NOTICES[new].format(id=oid))
+
+
+@router.callback_query(F.data.startswith("rc:"))
+async def show_receipts(cb: CallbackQuery) -> None:
+    oid = int(cb.data.split(":")[1])
+    rows = db.list_receipts(oid)
+    if not rows:
+        await safe_answer(cb, "Чек пока не прислан (или удалён по сроку хранения)", show_alert=True)
+        return
+    await safe_answer(cb)
+    for r in rows:
+        caption = f"Чек по заказу №{oid} · {utils.fmt_created(r['created_at'])}"
+        try:
+            await cb.bot.send_photo(cb.message.chat.id, r["file_id"], caption=caption)
+        except TelegramAPIError:
+            try:
+                await cb.bot.send_document(cb.message.chat.id, r["file_id"], caption=caption)
+            except TelegramAPIError:
+                if r["file_path"] and os.path.exists(r["file_path"]):
+                    await cb.bot.send_document(cb.message.chat.id, FSInputFile(r["file_path"]), caption=caption)

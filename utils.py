@@ -71,6 +71,8 @@ def order_text(row, for_supplier: bool = False) -> str:
     ]
     if for_supplier:
         lines.insert(3, f"Предоплата {config.PREPAY_PERCENT}%: {money(prepay_amount(row['total']))}")
+        n = db.receipt_count(row["id"])
+        lines.append(f"📸 Чек: получен ({n})" if n else "📸 Чек: пока нет")
         if row["username"]:
             lines.append(f"✉️ @{row['username']}")
         lines.append(f"🕒 Создан: {fmt_created(row['created_at'])}")
@@ -160,3 +162,44 @@ def parse_qty(text: str) -> int:
     if not t.isdigit() or not (1 <= int(t) <= config.MAX_QTY):
         raise InputError(f"Нужно целое число от 1 до {config.MAX_QTY}.")
     return int(t)
+
+
+def parse_price(text: str) -> int:
+    t = (text or "").strip().replace(" ", "").replace("₽", "").replace("р", "").replace("руб", "")
+    if not t.isdigit() or not (1 <= int(t) <= 1_000_000):
+        raise InputError("Цена: целое число рублей, например 250")
+    return int(t)
+
+
+def parse_any_date(text: str) -> date:
+    """Дата окончания акции: сегодня или позже (без ограничения в 2 дня)."""
+    m = re.fullmatch(r"\s*(\d{1,2})[./\-](\d{1,2})(?:[./\-](\d{2}|\d{4}))?\s*", text or "")
+    if not m:
+        raise InputError("Не понял дату. Напишите ДД.ММ или ДД.ММ.ГГГГ, например 31.12")
+    day, month = int(m.group(1)), int(m.group(2))
+    today = db.now_local().date()
+    try:
+        if m.group(3):
+            y = int(m.group(3)) + (2000 if len(m.group(3)) == 2 else 0)
+            d = date(y, month, day)
+        else:
+            d = date(today.year, month, day)
+            if d < today:
+                d = date(today.year + 1, month, day)
+    except ValueError:
+        raise InputError("Такой даты не существует.")
+    if d < today:
+        raise InputError("Эта дата уже прошла.")
+    return d
+
+
+def promo_text(p) -> str:
+    out = f"🎁 {p['title']}\n{p['text']}"
+    if p["ends_on"]:
+        out += f"\nДействует до {datetime.strptime(p['ends_on'], '%Y-%m-%d'):%d.%m.%Y}"
+    return out
+
+
+def price_list_text() -> str:
+    lines = [f"• {p['name']}: {money(p['price'])}" for p in db.list_products(True)]
+    return "Цены за штуку:\n" + "\n".join(lines) if lines else "Прайс пока пуст."

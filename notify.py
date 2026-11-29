@@ -23,3 +23,15 @@ async def to_user(bot: Bot, user_id: int, text: str) -> None:
         await bot.send_message(user_id, text)
     except TelegramAPIError as e:
         log.warning("Не удалось отправить сообщение пользователю %s: %s", user_id, e)
+
+
+async def file_to_suppliers(bot: Bot, file_id: str, caption: str, is_document: bool = False) -> None:
+    """Пересылает поставщикам фото (или файл-картинку) чека."""
+    for sid in config.SUPPLIER_IDS:
+        try:
+            if is_document:
+                await bot.send_document(sid, file_id, caption=caption)
+            else:
+                await bot.send_photo(sid, file_id, caption=caption)
+        except TelegramAPIError as e:
+            log.warning("Не удалось отправить чек поставщику %s: %s", sid, e)

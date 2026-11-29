@@ -13,9 +13,16 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
 # Telegram ID поставщиков через запятую, например: 123456789,987654321
 # Узнать свой ID можно у бота @userinfobot
-SUPPLIER_IDS = {
-    int(x) for x in os.getenv("SUPPLIER_IDS", "").replace(" ", "").split(",") if x.isdigit()
-}
+def _ids(name: str) -> set[int]:
+    return {int(x) for x in os.getenv(name, "").replace(" ", "").split(",") if x.isdigit()}
+
+
+# Поставщики: получают новые заказы, управляют заказами, товарами и ценами
+SUPPLIER_IDS = _ids("SUPPLIER_IDS")
+# Администраторы: всё то же, что поставщики, плюс управление акциями.
+# Заказы приходят только тем, кто указан в SUPPLIER_IDS (админу, чтобы получать заказы, укажите ID в обоих списках).
+ADMIN_IDS = _ids("ADMIN_IDS")
+STAFF_IDS = SUPPLIER_IDS | ADMIN_IDS
 
 # Реквизиты для предоплаты (показываются клиенту после заказа)
 PAY_PHONE = os.getenv("PAY_PHONE", "+7 000 000-00-00")
@@ -36,6 +43,14 @@ MIN_DAYS_AHEAD = int(os.getenv("MIN_DAYS_AHEAD", "2"))
 DATE_BUTTON_DAYS = int(os.getenv("DATE_BUTTON_DAYS", "8"))
 
 MAX_QTY = 100
+
+# Выбор времени кнопками: часы с TIME_FROM по TIME_TO включительно
+TIME_FROM = int(os.getenv("TIME_FROM", "8"))
+TIME_TO = int(os.getenv("TIME_TO", "21"))
+
+# Чеки предоплаты хранятся столько дней, потом удаляются автоматически
+RECEIPT_TTL_DAYS = int(os.getenv("RECEIPT_TTL_DAYS", "30"))
+RECEIPTS_DIR = os.getenv("RECEIPTS_DIR", str(Path(DB_PATH).parent / "receipts"))
 
 PRICE_IMAGE = BASE_DIR / "assets" / "price.jpg"
 FONT_REGULAR = BASE_DIR / "fonts" / "DejaVuSans.ttf"
