@@ -5,18 +5,17 @@ import time
 from datetime import date
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.types import CallbackQuery, Message
 
 import config
 import db
 import notify
 import ui
 import utils
-from tgutil import msg, render, safe_answer
+from tgutil import msg, render, safe_answer, send_price_images
 
 router = Router()
 
@@ -90,17 +89,8 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 @router.message(F.text == ui.BTN_PRICE)
 async def show_price(message: Message, state: FSMContext) -> None:
     await state.clear()
-    # картинка: загруженная поставщиком или исходная из проекта
-    sent = False
-    file_id = db.get_setting("price_photo")
-    if file_id:
-        try:
-            await message.answer_photo(file_id, caption="Прайс")
-            sent = True
-        except TelegramAPIError:
-            sent = False
-    if not sent and config.PRICE_IMAGE.exists():
-        await message.answer_photo(FSInputFile(config.PRICE_IMAGE), caption="Прайс")
+    # картинки прайса (одна или альбом)
+    await send_price_images(message)
     # текст всегда: актуальные цены из базы + действующие акции
     await message.answer(
         utils.price_list_text() + _promos_block(), reply_markup=ui.main_menu(message.from_user.id)

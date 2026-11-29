@@ -210,7 +210,7 @@ def products_kb(products) -> InlineKeyboardMarkup:
         [_b(("" if p["active"] else "🙈 ") + f"{p['btn']} · {p['price']} ₽", f"pr:{p['id']}")] for p in products
     ]
     rows.append([_b("➕ Добавить товар", "pr:add")])
-    rows.append([_b("🖼 Картинка прайса", "pr:photo")])
+    rows.append([_b("🖼 Картинки прайса", "pr:photo")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -234,10 +234,16 @@ def cancel_kb(data: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[_b("⬅️ Отмена", data)]])
 
 
-def price_photo_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[[_b("↩️ Вернуть исходную", "pr:photoreset")], [_b("⬅️ Отмена", "pr:list")]]
-    )
+def price_images_kb(images, default_exists: bool, default_visible: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if default_exists:
+        rows.append([_b("🙈 Скрыть исходную" if default_visible else "👁 Показать исходную", "pr:imgdef")])
+    for n, img in enumerate(images, 1):
+        rows.append([_b(f"🗑 Удалить картинку {n}", f"pr:imgdel:{img['id']}")])
+    rows.append([_b("➕ Добавить картинку", "pr:imgadd")])
+    rows.append([_b("👁 Как видит клиент", "pr:imgview")])
+    rows.append([_b("⬅️ К товарам", "pr:list")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # ---------- акции (для поставщика) ----------

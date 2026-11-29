@@ -4,11 +4,12 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
+import config
 import db
 import ui
 import utils
 from filters import IsSupplier
-from tgutil import render, safe_answer
+from tgutil import render, safe_answer, send_price_images
 
 router = Router()
 router.message.filter(IsSupplier())
@@ -46,6 +47,25 @@ async def show_card(target: Message | CallbackQuery, pid: int) -> None:
         await show_list(target)
         return
     await render(target, _card_text(p), ui.product_card_kb(p))
+
+
+MAX_UPLOADED_IMAGES = 9  # вместе с исходной не больше 10: лимит альбома Telegram
+
+
+async def show_images(target: Message | CallbackQuery, note: str = "") -> None:
+    images = db.list_price_images()
+    default_exists = config.PRICE_IMAGE.exists()
+    default_visible = default_exists and db.get_setting("price_default_hidden") != "1"
+    parts = []
+    if note:
+        parts.append(note)
+    parts.append(
+        "🖼 Картинки прайса\n"
+        f"Исходная: {'показывается' if default_visible else ('скрыта' if default_exists else 'нет')}\n"
+        f"Загружено вами: {len(images)} из {MAX_UPLOADED_IMAGES}\n"
+        "Клиент видит все картинки одним альбомом, а под ним текст с актуальными ценами."
+    )
+    await render(target, "\n\n".join(parts), ui.price_images_kb(images, default_exists, default_visible))
 
 
 def _valid_name(text: str) -> str:
@@ -118,17 +138,24 @@ async def products_cb(cb: CallbackQuery, state: FSMContext) -> None:
         await show_list(cb)
     elif action == "photo":
         await state.clear()
-        await state.set_state(ProductFSM.photo)
-        await render(
-            cb,
-            "🖼 Пришлите новую картинку прайса (как фото). Она будет показываться клиентам "
-            "вместе с текстом актуальных цен.",
-            ui.price_photo_kb(),
-        )
-    elif action == "photoreset":
-        db.set_setting("price_photo", "")
+        await show_images(cb)
+    elif action == "imgadd":
+        if len(db.list_price_images()) >= MAX_UPLOADED_IMAGES:
+            await show_images(cb, f"Можно не больше {MAX_UPLOADED_IMAGES} загруженных картинок. Удалите лишнюю.")
+            return
         await state.clear()
-        await render(cb, "Вернул исходную картинку прайса ✅", ui.cancel_kb("pr:list"))
+        await state.set_state(ProductFSM.photo)
+        await render(cb, "🖼 Пришлите картинку прайса (как фото).", ui.cancel_kb("pr:photo"))
+    elif action == "imgdel":
+        db.delete_price_image(int(parts[2]))
+        await show_images(cb, "Картинка удалена.")
+    elif action == "imgdef":
+        hidden = db.get_setting("price_default_hidden") == "1"
+        db.set_setting("price_default_hidden", "" if hidden else "1")
+        await show_images(cb)
+    elif action == "imgview":
+        if not await send_price_images(cb.message, "Так видит клиент"):
+            await cb.message.answer("Картинок прайса нет: клиент увидит только текст с ценами.")
 
 
 @router.message(ProductFSM.add_name, ui.TEXT_INPUT)
@@ -187,7 +214,10 @@ async def edit_name(message: Message, state: FSMContext) -> None:
 
 @router.message(ProductFSM.photo, F.photo)
 async def set_price_photo(message: Message, state: FSMContext) -> None:
-    db.set_setting("price_photo", message.photo[-1].file_id)
+    if len(db.list_price_images()) >= MAX_UPLOADED_IMAGES:
+        await state.clear()
+        await show_images(message, f"Можно не больше {MAX_UPLOADED_IMAGES} загруженных картинок.")
+        return
+    db.add_price_image(message.photo[-1].file_id)
     await state.clear()
-    await message.answer("✅ Картинка прайса обновлена.")
-    await show_list(message)
+    await show_images(message, "✅ Картинка добавлена.")

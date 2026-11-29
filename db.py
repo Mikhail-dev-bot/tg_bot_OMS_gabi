@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS receipts (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_receipts_order ON receipts(order_id);
+CREATE TABLE IF NOT EXISTS price_images (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id TEXT NOT NULL
+);
 """
 
 ACTIVE_STATUSES = ("new", "confirmed")
@@ -86,6 +90,15 @@ def init() -> None:
                     "INSERT INTO products (name, btn, price, sort) VALUES (?, ?, ?, ?)",
                     (it["name"], it["btn"], it["price"], i),
                 )
+        # перенос картинки из прошлой версии (там была одна заменяемая картинка прайса)
+        old = c.execute("SELECT value FROM settings WHERE key = 'price_photo'").fetchone()
+        if old and old["value"]:
+            c.execute("INSERT INTO price_images (file_id) VALUES (?)", (old["value"],))
+            c.execute("UPDATE settings SET value = '' WHERE key = 'price_photo'")
+            c.execute(
+                "INSERT INTO settings (key, value) VALUES ('price_default_hidden', '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = '1'"
+            )
 
 
 def now_local() -> datetime:
@@ -223,6 +236,23 @@ def set_setting(key: str, value: str) -> None:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
+
+
+# ---------- картинки прайса ----------
+
+def list_price_images():
+    with _conn() as c:
+        return c.execute("SELECT * FROM price_images ORDER BY id").fetchall()
+
+
+def add_price_image(file_id: str) -> int:
+    with _conn() as c:
+        return c.execute("INSERT INTO price_images (file_id) VALUES (?)", (file_id,)).lastrowid
+
+
+def delete_price_image(image_id: int) -> None:
+    with _conn() as c:
+        c.execute("DELETE FROM price_images WHERE id = ?", (image_id,))
 
 
 # ---------- акции ----------
