@@ -82,7 +82,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         f"{ui.BTN_MY}: ваши заказы"
     )
     if uid in config.STAFF_IDS:
-        text += f"\n\nВы вошли как {'администратор' if uid in config.ADMIN_IDS else 'поставщик'}."
+        text += "\n\nВы вошли как поставщик."
     text += _promos_block()
     await message.answer(text, reply_markup=ui.main_menu(uid))
 

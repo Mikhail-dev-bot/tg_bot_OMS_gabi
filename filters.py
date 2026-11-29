@@ -5,14 +5,14 @@ import config
 
 
 class IsSupplier(BaseFilter):
-    """Сотрудники: поставщики и администраторы."""
+    """Поставщики (SUPPLIER_IDS)."""
 
     async def __call__(self, event: Message | CallbackQuery) -> bool:
         return event.from_user is not None and event.from_user.id in config.STAFF_IDS
 
 
 class IsAdmin(BaseFilter):
-    """Только администраторы (ADMIN_IDS)."""
+    """Администраторы (ADMIN_IDS). Пока нигде не используется: роль зарезервирована."""
 
     async def __call__(self, event: Message | CallbackQuery) -> bool:
         return event.from_user is not None and event.from_user.id in config.ADMIN_IDS

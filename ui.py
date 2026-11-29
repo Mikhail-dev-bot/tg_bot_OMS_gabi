@@ -18,11 +18,11 @@ BTN_PROMO = "🎁 Акции"
 BTN_ORDERS = "📋 Заказы"
 BTN_ARCHIVE = "🗂 Все заказы"
 BTN_PRODUCTS = "🛠 Товары и цены"
-BTN_PROMO_ADMIN = "⚙️ Управление акциями"
+BTN_PROMO_MANAGE = "⚙️ Управление акциями"
 BTN_SHARE_PHONE = "📱 Отправить мой номер"
 
 MENU_BUTTONS = {
-    BTN_ORDER, BTN_PRICE, BTN_MY, BTN_PROMO, BTN_ORDERS, BTN_ARCHIVE, BTN_PRODUCTS, BTN_PROMO_ADMIN,
+    BTN_ORDER, BTN_PRICE, BTN_MY, BTN_PROMO, BTN_ORDERS, BTN_ARCHIVE, BTN_PRODUCTS, BTN_PROMO_MANAGE,
 }
 # Обычный текстовый ввод: не кнопка меню и не команда (чтобы кнопки меню работали в любом состоянии)
 TEXT_INPUT = F.text & ~F.text.in_(MENU_BUTTONS) & ~F.text.startswith("/")
@@ -40,10 +40,7 @@ def main_menu(user_id: int) -> ReplyKeyboardMarkup:
     rows = [[KeyboardButton(text=BTN_ORDER), KeyboardButton(text=BTN_PRICE)], row2]
     if user_id in config.STAFF_IDS:
         rows.append([KeyboardButton(text=BTN_ORDERS), KeyboardButton(text=BTN_ARCHIVE)])
-        last = [KeyboardButton(text=BTN_PRODUCTS)]
-        if user_id in config.ADMIN_IDS:
-            last.append(KeyboardButton(text=BTN_PROMO_ADMIN))
-        rows.append(last)
+        rows.append([KeyboardButton(text=BTN_PRODUCTS), KeyboardButton(text=BTN_PROMO_MANAGE)])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
@@ -243,7 +240,7 @@ def price_photo_kb() -> InlineKeyboardMarkup:
     )
 
 
-# ---------- акции (для администратора) ----------
+# ---------- акции (для поставщика) ----------
 
 def promos_kb(promos) -> InlineKeyboardMarkup:
     rows = []

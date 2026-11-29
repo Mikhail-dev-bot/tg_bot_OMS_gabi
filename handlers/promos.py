@@ -1,4 +1,4 @@
-"""Администратор: акции. Клиенты видят кнопку и блок «Акции» только пока есть действующие акции."""
+"""Поставщик: управление акциями. Клиенты видят кнопку и блок «Акции» только пока есть действующие акции."""
 import asyncio
 import logging
 
@@ -11,14 +11,14 @@ from aiogram.types import CallbackQuery, Message
 import db
 import ui
 import utils
-from filters import IsAdmin
+from filters import IsSupplier
 from tgutil import render, safe_answer
 
 log = logging.getLogger(__name__)
 
 router = Router()
-router.message.filter(IsAdmin())
-router.callback_query.filter(IsAdmin())
+router.message.filter(IsSupplier())
+router.callback_query.filter(IsSupplier())
 
 
 class PromoFSM(StatesGroup):
@@ -55,7 +55,7 @@ async def show_card(target: Message | CallbackQuery, pid: int) -> None:
     await render(target, _card_text(p), ui.promo_card_kb(p))
 
 
-@router.message(F.text == ui.BTN_PROMO_ADMIN)
+@router.message(F.text == ui.BTN_PROMO_MANAGE)
 async def open_promos(message: Message, state: FSMContext) -> None:
     await state.clear()
     await show_list(message)
@@ -66,7 +66,7 @@ async def _create(message_or_cb: Message | CallbackQuery, state: FSMContext, end
     pid = db.add_promo(data["title"], data["text"], ends_on)
     await state.clear()
     target = message_or_cb.message if isinstance(message_or_cb, CallbackQuery) else message_or_cb
-    # обновляем меню администратору: там появилась кнопка «Акции»
+    # обновляем меню поставщику: там появилась кнопка «Акции»
     await target.answer("✅ Акция создана и уже видна клиентам.", reply_markup=ui.main_menu(message_or_cb.from_user.id))
     await show_card(target, pid)
 

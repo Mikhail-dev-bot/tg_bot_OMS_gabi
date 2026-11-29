@@ -242,7 +242,7 @@ def get_promo(promo_id: int):
 
 
 def list_promos():
-    """Все акции для администратора (новые сверху)."""
+    """Все акции для поставщика (новые сверху)."""
     with _conn() as c:
         return c.execute("SELECT * FROM promos ORDER BY id DESC").fetchall()
 
