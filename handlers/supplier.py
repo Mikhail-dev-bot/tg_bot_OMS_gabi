@@ -9,7 +9,6 @@ from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, Message
 
 import db
 import notify
-import table_image
 import ui
 import utils
 from filters import IsSupplier
@@ -45,6 +44,8 @@ async def send_orders(bot: Bot, chat_id: int, active_only: bool) -> None:
     if not rows:
         await bot.send_message(chat_id, "Активных заказов нет." if active_only else "Заказов пока нет.")
         return
+
+    import table_image  # Pillow подгружается при первом показе таблицы, а не при старте бота
 
     title = "Активные заказы" if active_only else "Все заказы"
     images = await asyncio.to_thread(table_image.render_table, rows, title)

@@ -1,6 +1,7 @@
 """Рисует таблицу заказов картинкой (PNG), чтобы поставщик видел её как скриншот."""
 import io
 from datetime import datetime
+from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -35,6 +36,12 @@ STATUS_COLORS = {
 }
 
 
+@lru_cache(maxsize=8)
+def _font(path: str, size: int):
+    """Шрифты читаются с диска один раз, а не при каждой отрисовке таблицы."""
+    return ImageFont.truetype(path, size)
+
+
 def _wrap(font, text: str, max_w: float) -> list[str]:
     lines: list[str] = []
     for para in str(text).split("\n"):
@@ -59,9 +66,9 @@ def _wrap(font, text: str, max_w: float) -> list[str]:
 
 
 def _render_chunk(rows, title: str, page_info: str) -> bytes:
-    font = ImageFont.truetype(str(config.FONT_REGULAR), FONT_SIZE)
-    bold = ImageFont.truetype(str(config.FONT_BOLD), FONT_SIZE)
-    title_font = ImageFont.truetype(str(config.FONT_BOLD), FONT_SIZE + 6)
+    font = _font(str(config.FONT_REGULAR), FONT_SIZE)
+    bold = _font(str(config.FONT_BOLD), FONT_SIZE)
+    title_font = _font(str(config.FONT_BOLD), FONT_SIZE + 6)
     line_h = FONT_SIZE + 8
     width = sum(w for _, w in COLUMNS)
 

@@ -2,6 +2,7 @@
 import json
 import secrets
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -78,15 +79,41 @@ CREATE TABLE IF NOT EXISTS price_images (
 ACTIVE_STATUSES = ("new", "confirmed")
 
 
+# Одно постоянное соединение на весь процесс: не тратим CPU на открытие файла при каждом запросе.
+# Замок нужен, потому что очистка чеков работает в отдельном потоке.
+_lock = threading.RLock()
+_state: dict = {"path": None, "con": None}
+_products_cache: list | None = None
+
+
+def _connect():
+    global _products_cache
+    if _state["con"] is None or _state["path"] != config.DB_PATH:
+        if _state["con"] is not None:
+            _state["con"].close()
+        Path(config.DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(config.DB_PATH, check_same_thread=False)
+        con.row_factory = sqlite3.Row
+        _state.update(path=config.DB_PATH, con=con)
+        _products_cache = None
+    return _state["con"]
+
+
 @contextmanager
 def _conn():
-    con = sqlite3.connect(config.DB_PATH)
-    con.row_factory = sqlite3.Row
-    try:
-        yield con
-        con.commit()
-    finally:
-        con.close()
+    with _lock:
+        con = _connect()
+        try:
+            yield con
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+
+
+def _invalidate_products() -> None:
+    global _products_cache
+    _products_cache = None
 
 
 def init() -> None:
@@ -110,6 +137,7 @@ def init() -> None:
         for r in c.execute("SELECT id FROM orders WHERE uid IS NULL OR uid = ''").fetchall():
             c.execute("UPDATE orders SET uid = ? WHERE id = ?", (_new_uid(c), r["id"]))
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_uid ON orders(uid)")
+        _invalidate_products()
         # перенос картинки из прошлой версии (там была одна заменяемая картинка прайса)
         old = c.execute("SELECT value FROM settings WHERE key = 'price_photo'").fetchone()
         if old and old["value"]:
@@ -322,14 +350,21 @@ def list_user_ids() -> list[int]:
 # ---------- товары ----------
 
 def list_products(active_only: bool = True):
-    sql = "SELECT * FROM products" + (" WHERE active = 1" if active_only else "") + " ORDER BY sort, id"
-    with _conn() as c:
-        return c.execute(sql).fetchall()
+    """Товары читаются из памяти: корзина и меню обращаются к ним постоянно. Кэш сбрасывается при любой правке."""
+    global _products_cache
+    with _lock:
+        if _products_cache is None:
+            with _conn() as c:
+                _products_cache = c.execute("SELECT * FROM products ORDER BY sort, id").fetchall()
+        rows = _products_cache
+    return [p for p in rows if p["active"]] if active_only else list(rows)
 
 
 def get_product(product_id: int):
-    with _conn() as c:
-        return c.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+    for p in list_products(active_only=False):
+        if p["id"] == product_id:
+            return p
+    return None
 
 
 def add_product(name: str, price: int) -> int:
@@ -338,27 +373,32 @@ def add_product(name: str, price: int) -> int:
         cur = c.execute(
             "INSERT INTO products (name, btn, price, sort) VALUES (?, ?, ?, ?)", (name, name[:30], price, nxt)
         )
+        _invalidate_products()
         return cur.lastrowid
 
 
 def set_product_price(product_id: int, price: int) -> None:
     with _conn() as c:
         c.execute("UPDATE products SET price = ? WHERE id = ?", (price, product_id))
+        _invalidate_products()
 
 
 def set_product_name(product_id: int, name: str) -> None:
     with _conn() as c:
         c.execute("UPDATE products SET name = ?, btn = ? WHERE id = ?", (name, name[:30], product_id))
+        _invalidate_products()
 
 
 def set_product_active(product_id: int, active: bool) -> None:
     with _conn() as c:
         c.execute("UPDATE products SET active = ? WHERE id = ?", (1 if active else 0, product_id))
+        _invalidate_products()
 
 
 def delete_product(product_id: int) -> None:
     with _conn() as c:
         c.execute("DELETE FROM products WHERE id = ?", (product_id,))
+        _invalidate_products()
 
 
 # ---------- настройки ----------
