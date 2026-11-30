@@ -14,15 +14,18 @@ import utils
 BTN_ORDER = "🛒 Заказ"
 BTN_PRICE = "💰 Прайс"
 BTN_MY = "📦 Мои заказы"
+BTN_PROFILE = "👤 Мои данные"
 BTN_PROMO = "🎁 Акции"
 BTN_ORDERS = "📋 Заказы"
 BTN_ARCHIVE = "🗂 Все заказы"
 BTN_PRODUCTS = "🛠 Товары и цены"
 BTN_PROMO_MANAGE = "⚙️ Управление акциями"
+BTN_ADMIN = "🛡 Админ-панель"
 BTN_SHARE_PHONE = "📱 Отправить мой номер"
 
 MENU_BUTTONS = {
-    BTN_ORDER, BTN_PRICE, BTN_MY, BTN_PROMO, BTN_ORDERS, BTN_ARCHIVE, BTN_PRODUCTS, BTN_PROMO_MANAGE,
+    BTN_ORDER, BTN_PRICE, BTN_MY, BTN_PROFILE, BTN_PROMO, BTN_ORDERS, BTN_ARCHIVE, BTN_PRODUCTS,
+    BTN_PROMO_MANAGE, BTN_ADMIN,
 }
 # Обычный текстовый ввод: не кнопка меню и не команда (чтобы кнопки меню работали в любом состоянии)
 TEXT_INPUT = F.text & ~F.text.in_(MENU_BUTTONS) & ~F.text.startswith("/")
@@ -34,13 +37,15 @@ def _b(text: str, data: str) -> InlineKeyboardButton:
 
 def main_menu(user_id: int) -> ReplyKeyboardMarkup:
     """Меню зависит от роли. Кнопка «Акции» показывается, только если есть действующие акции."""
-    row2 = [KeyboardButton(text=BTN_MY)]
+    row2 = [KeyboardButton(text=BTN_MY), KeyboardButton(text=BTN_PROFILE)]
     if db.active_promos():
         row2.append(KeyboardButton(text=BTN_PROMO))
     rows = [[KeyboardButton(text=BTN_ORDER), KeyboardButton(text=BTN_PRICE)], row2]
     if user_id in config.STAFF_IDS:
         rows.append([KeyboardButton(text=BTN_ORDERS), KeyboardButton(text=BTN_ARCHIVE)])
         rows.append([KeyboardButton(text=BTN_PRODUCTS), KeyboardButton(text=BTN_PROMO_MANAGE)])
+        if user_id in config.ADMIN_IDS:
+            rows.append([KeyboardButton(text=BTN_ADMIN)])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
@@ -165,8 +170,20 @@ def edit_kb() -> InlineKeyboardMarkup:
             [_b("🛒 Товары", "edit:items")],
             [_b("📅 Дата и время", "edit:dt")],
             [_b("👤 ФИО", "edit:name"), _b("📞 Телефон", "edit:phone")],
+            [_b("💬 Комментарий", "edit:comment")],
             [_b("⬅️ Назад", "edit:back")],
         ]
+    )
+
+
+def comment_kb(has_comment: bool) -> InlineKeyboardMarkup:
+    label = "🗑 Убрать комментарий" if has_comment else "➡️ Без комментария"
+    return InlineKeyboardMarkup(inline_keyboard=[[_b(label, "cm:skip")]])
+
+
+def profile_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[_b("✏️ Изменить ФИО", "pf:name")], [_b("✏️ Изменить телефон", "pf:phone")]]
     )
 
 
@@ -279,3 +296,67 @@ def promo_send_kb(pid: int, n: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[[_b(f"📣 Да, отправить ({n})", f"ap:sendyes:{pid}"), _b("⬅️ Нет", f"ap:{pid}")]]
     )
+
+
+# ---------- админ-панель ----------
+
+def admin_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [_b("🔍 Найти заказ", "ad:find")],
+            [_b("🕘 Последние 10 заказов", "ad:recent")],
+            [_b("📊 Сводка", "ad:stats")],
+        ]
+    )
+
+
+def admin_results_kb(rows) -> InlineKeyboardMarkup:
+    buttons = [
+        [_b(f"№{r['id']} · {r['uid']} · {r['full_name'][:18]} · {utils.STATUS_PLAIN[r['status']]}", f"ao:{r['id']}")]
+        for r in rows
+    ]
+    buttons.append([_b("⬅️ В админ-панель", "ad:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def admin_order_kb(oid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [_b("🔄 Статус", f"ao:{oid}:st"), _b("👤 ФИО", f"ao:{oid}:ed:name"), _b("📞 Телефон", f"ao:{oid}:ed:phone")],
+            [_b("📅 Дата и время", f"ao:{oid}:ed:dt"), _b("💬 Комментарий", f"ao:{oid}:ed:cm")],
+            [_b("🧾 Состав", f"ao:{oid}:items"), _b("📸 Чеки", f"ao:{oid}:rc")],
+            [_b("🗑 Удалить заказ", f"ao:{oid}:del")],
+            [_b("⬅️ В админ-панель", "ad:menu")],
+        ]
+    )
+
+
+def admin_status_kb(oid: int, current: str) -> InlineKeyboardMarkup:
+    rows = [
+        [_b(("• " if k == current else "") + label, f"ao:{oid}:setst:{k}")]
+        for k, label in utils.STATUS_LABELS.items()
+    ]
+    rows.append([_b("⬅️ К заказу", f"ao:{oid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_items_kb(oid: int, items) -> InlineKeyboardMarkup:
+    rows = []
+    for i, (name, qty, _price) in enumerate(items):
+        rows.append(
+            [
+                _b("−", f"ao:{oid}:q:{i}:-1"),
+                _b(f"{name[:16]} × {qty}", "ao:noop"),
+                _b("+", f"ao:{oid}:q:{i}:1"),
+                _b("❌", f"ao:{oid}:rm:{i}"),
+            ]
+        )
+    rows.append([_b("➕ Добавить товар", f"ao:{oid}:addm")])
+    rows.append([_b("⬅️ К заказу", f"ao:{oid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_products_kb(oid: int) -> InlineKeyboardMarkup:
+    rows = [[_b(f"{p['btn']} · {p['price']} ₽", f"ao:{oid}:addp:{p['id']}")] for p in db.list_products(True)]
+    rows.append([_b("⬅️ Назад к составу", f"ao:{oid}:items")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)

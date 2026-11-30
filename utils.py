@@ -63,20 +63,34 @@ def order_text(row, for_supplier: bool = False) -> str:
     items = order_items(row)
     lines = [
         f"📦 Заказ №{row['id']} · {STATUS_LABELS[row['status']]}",
+        f"🔖 UID: {row['uid']}",
         items_lines(items),
         f"Итого: {money(row['total'])}",
         f"📅 Получение: {fmt_pickup(row['pickup'])}",
         f"👤 {row['full_name']}",
         f"📞 {row['phone']}",
     ]
+    if row["comment"]:
+        lines.append(f"💬 Комментарий: {row['comment']}")
     if for_supplier:
-        lines.insert(3, f"Предоплата {config.PREPAY_PERCENT}%: {money(prepay_amount(row['total']))}")
+        lines.insert(4, f"Предоплата {config.PREPAY_PERCENT}%: {money(prepay_amount(row['total']))}")
         n = db.receipt_count(row["id"])
         lines.append(f"📸 Чек: получен ({n})" if n else "📸 Чек: пока нет")
         if row["username"]:
             lines.append(f"✉️ @{row['username']}")
         lines.append(f"🕒 Создан: {fmt_created(row['created_at'])}")
     return "\n".join(lines)
+
+
+def order_admin_text(row) -> str:
+    """Подробная карточка заказа для администратора: всё, что нужно для разбора проблем."""
+    out = order_text(row, for_supplier=True) + f"\n🆔 Telegram ID клиента: {row['user_id']}"
+    log = db.list_order_log(row["id"], 5)
+    if log:
+        out += "\n\n📝 Последние изменения:\n" + "\n".join(
+            f"{fmt_created(e['created_at'])}: {e['text']}" for e in reversed(log)
+        )
+    return out
 
 
 def prepay_block(total: int) -> str:
@@ -203,3 +217,28 @@ def promo_text(p) -> str:
 def price_list_text() -> str:
     lines = [f"• {p['name']}: {money(p['price'])}" for p in db.list_products(True)]
     return "Цены за штуку:\n" + "\n".join(lines) if lines else "Прайс пока пуст."
+
+
+def parse_comment(text: str) -> str:
+    t = (text or "").strip()
+    if not (1 <= len(t) <= 300):
+        raise InputError("Комментарий: до 300 символов.")
+    return t
+
+
+def parse_pickup_any(text: str) -> str:
+    """Дата и время получения для администратора, без ограничений по сроку: 'ДД.ММ.ГГГГ ЧЧ:ММ' или 'ДД.ММ ЧЧ:ММ'."""
+    m = re.fullmatch(
+        r"\s*(\d{1,2})[./\-](\d{1,2})(?:[./\-](\d{2}|\d{4}))?\s+(\d{1,2})[:.](\d{2})\s*", text or ""
+    )
+    if not m:
+        raise InputError("Формат: ДД.ММ.ГГГГ ЧЧ:ММ, например 05.12.2026 14:30")
+    day, month, h, mi = int(m.group(1)), int(m.group(2)), int(m.group(4)), int(m.group(5))
+    year = db.now_local().year
+    if m.group(3):
+        year = int(m.group(3)) + (2000 if len(m.group(3)) == 2 else 0)
+    try:
+        d = datetime(year, month, day, h, mi)
+    except ValueError:
+        raise InputError("Такой даты или времени не существует.")
+    return d.strftime("%Y-%m-%d %H:%M")

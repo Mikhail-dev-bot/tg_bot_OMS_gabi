@@ -12,7 +12,7 @@ from aiohttp import web
 
 import config
 import db
-from handlers import client, products, promos, supplier
+from handlers import admin, client, products, promos, supplier
 
 log = logging.getLogger("bot")
 
@@ -72,7 +72,7 @@ async def main() -> None:
     dp = Dispatcher(storage=MemoryStorage())
     dp.errors.register(on_error)
     # Сначала роли сотрудников (их кнопки и состояния), клиентский сценарий последним
-    dp.include_routers(promos.router, products.router, supplier.router, client.router)
+    dp.include_routers(admin.router, promos.router, products.router, supplier.router, client.router)
 
     await bot.set_my_commands([BotCommand(command="start", description="Главное меню")])
     runner = await start_health_server()

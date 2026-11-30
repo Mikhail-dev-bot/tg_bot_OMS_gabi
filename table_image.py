@@ -9,7 +9,7 @@ import utils
 
 # (заголовок, ширина колонки)
 COLUMNS = [
-    ("№", 60),
+    ("№ / UID", 140),
     ("Получение", 190),
     ("ФИО", 250),
     ("Телефон", 250),
@@ -70,11 +70,11 @@ def _render_chunk(rows, title: str, page_info: str) -> bytes:
     for r in rows:
         items = utils.order_items(r)
         cells = [
-            f"{r['id']}",
+            f"{r['id']}\n{r['uid']}",
             utils.fmt_pickup(r["pickup"]).replace(" ", "\n"),
             r["full_name"],
             r["phone"],
-            "\n".join(f"{n} × {q}" for n, q, _ in items),
+            "\n".join(f"{n} × {q}" for n, q, _ in items) + (f"\nКомм.: {r['comment']}" if r["comment"] else ""),
             utils.money(r["total"]),
             utils.STATUS_PLAIN[r["status"]],
         ]
