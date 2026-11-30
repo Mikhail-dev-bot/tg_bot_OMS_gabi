@@ -95,7 +95,7 @@ def order_admin_text(row) -> str:
 
 def prepay_block(total: int) -> str:
     return (
-        f"Предоплата {config.PREPAY_PERCENT}% на банковскую карту по:\n"
+        f"Предоплата {config.PREPAY_PERCENT}% на банковскую карту по номеру телефона:\n"
         f"{config.PAY_PHONE} - {config.PAY_BANK}\n"
         f"Сумма: {money(total)}\n"
         f"Предоплата: {money(prepay_amount(total))}"
