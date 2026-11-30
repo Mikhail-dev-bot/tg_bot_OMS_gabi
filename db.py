@@ -1,5 +1,6 @@
 """Работа с базой SQLite: пользователи и заказы."""
 import json
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
@@ -24,7 +25,9 @@ CREATE TABLE IF NOT EXISTS orders (
     pickup     TEXT NOT NULL,          -- 'YYYY-MM-DD HH:MM'
     full_name  TEXT NOT NULL,
     phone      TEXT NOT NULL,
-    status     TEXT NOT NULL DEFAULT 'new'
+    status     TEXT NOT NULL DEFAULT 'new',
+    uid        TEXT,                   -- короткий уникальный код заказа для поиска
+    comment    TEXT                    -- комментарий клиента к заказу
 );
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
@@ -58,6 +61,14 @@ CREATE TABLE IF NOT EXISTS receipts (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_receipts_order ON receipts(order_id);
+CREATE TABLE IF NOT EXISTS order_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id   INTEGER NOT NULL,
+    who        INTEGER,                -- Telegram ID того, кто изменил (NULL для системы)
+    text       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_log_order ON order_log(order_id);
 CREATE TABLE IF NOT EXISTS price_images (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     file_id TEXT NOT NULL
@@ -90,6 +101,15 @@ def init() -> None:
                     "INSERT INTO products (name, btn, price, sort) VALUES (?, ?, ?, ?)",
                     (it["name"], it["btn"], it["price"], i),
                 )
+        # миграция: колонки uid и comment для баз прошлых версий, UID для старых заказов
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(orders)")}
+        if "uid" not in cols:
+            c.execute("ALTER TABLE orders ADD COLUMN uid TEXT")
+        if "comment" not in cols:
+            c.execute("ALTER TABLE orders ADD COLUMN comment TEXT")
+        for r in c.execute("SELECT id FROM orders WHERE uid IS NULL OR uid = ''").fetchall():
+            c.execute("UPDATE orders SET uid = ? WHERE id = ?", (_new_uid(c), r["id"]))
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_uid ON orders(uid)")
         # перенос картинки из прошлой версии (там была одна заменяемая картинка прайса)
         old = c.execute("SELECT value FROM settings WHERE key = 'price_photo'").fetchone()
         if old and old["value"]:
@@ -101,6 +121,17 @@ def init() -> None:
             )
 
 
+UID_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # без похожих символов: 0/O, 1/I/L
+UID_LEN = 8
+
+
+def _new_uid(c) -> str:
+    while True:
+        uid = "".join(secrets.choice(UID_ALPHABET) for _ in range(UID_LEN))
+        if not c.execute("SELECT 1 FROM orders WHERE uid = ?", (uid,)).fetchone():
+            return uid
+
+
 def now_local() -> datetime:
     return datetime.now(ZoneInfo(config.TZ))
 
@@ -108,6 +139,25 @@ def now_local() -> datetime:
 def get_user(user_id: int):
     with _conn() as c:
         return c.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+
+
+def set_user_name(user_id: int, full_name: str) -> None:
+    """Меняет ФИО в профиле. Это одна запись на Telegram ID: дублей клиента не возникает."""
+    with _conn() as c:
+        c.execute(
+            "INSERT INTO users (user_id, full_name) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET full_name = excluded.full_name",
+            (user_id, full_name),
+        )
+
+
+def set_user_phone(user_id: int, phone: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "INSERT INTO users (user_id, phone) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET phone = excluded.phone",
+            (user_id, phone),
+        )
 
 
 def save_user(user_id: int, full_name: str, phone: str) -> None:
@@ -119,12 +169,13 @@ def save_user(user_id: int, full_name: str, phone: str) -> None:
         )
 
 
-def create_order(user_id, username, items, total, pickup, full_name, phone) -> int:
-    """items: список [название, количество, цена за штуку]."""
+def create_order(user_id, username, items, total, pickup, full_name, phone, comment: str = "") -> int:
+    """items: список [название, количество, цена за штуку].
+    ФИО и телефон записываются в заказ как есть на момент оформления и потом не меняются сами."""
     with _conn() as c:
         cur = c.execute(
-            "INSERT INTO orders (created_at, user_id, username, items_json, total, pickup, full_name, phone) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO orders (created_at, user_id, username, items_json, total, pickup, full_name, phone, "
+            "uid, comment) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 now_local().strftime("%Y-%m-%d %H:%M:%S"),
                 user_id,
@@ -134,7 +185,13 @@ def create_order(user_id, username, items, total, pickup, full_name, phone) -> i
                 pickup,
                 full_name,
                 phone,
+                _new_uid(c),
+                comment or None,
             ),
+        )
+        c.execute(
+            "INSERT INTO order_log (order_id, who, text, created_at) VALUES (?, ?, ?, ?)",
+            (cur.lastrowid, user_id, "заказ создан клиентом", now_local().strftime("%Y-%m-%d %H:%M:%S")),
         )
         return cur.lastrowid
 
@@ -164,6 +221,89 @@ def list_orders(active_only=False, user_id=None, limit=None, newest_first=False)
 def set_status(order_id: int, status: str) -> None:
     with _conn() as c:
         c.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
+
+
+ORDER_EDITABLE = {"full_name", "phone", "pickup", "comment", "status", "items_json", "total"}
+
+
+def update_order(order_id: int, **fields) -> None:
+    """Правка полей заказа (для администратора). Разрешены только поля из ORDER_EDITABLE."""
+    bad = set(fields) - ORDER_EDITABLE
+    if bad or not fields:
+        raise ValueError(f"Нельзя менять поля: {bad or 'нет полей'}")
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    with _conn() as c:
+        c.execute(f"UPDATE orders SET {sets} WHERE id = ?", (*fields.values(), order_id))
+
+
+def get_order_by_uid(uid: str):
+    with _conn() as c:
+        return c.execute("SELECT * FROM orders WHERE uid = ?", (uid.strip().upper(),)).fetchone()
+
+
+def find_orders(query: str, limit: int = 10):
+    """Поиск заказов: UID, номер заказа, Telegram ID, телефон (цифры), ФИО, @username, комментарий."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    qd = "".join(ch for ch in q if ch.isdigit())
+    ql = q.casefold().lstrip("@")
+    out = []
+    for r in list_orders(newest_first=True):
+        phone_digits = "".join(ch for ch in r["phone"] if ch.isdigit())
+        hit = (
+            (r["uid"] or "").upper() == q.upper()
+            or q == str(r["id"])
+            or q == str(r["user_id"])
+            or (len(qd) >= 4 and qd in phone_digits)
+            or ql in r["full_name"].casefold()
+            or (r["username"] and ql in r["username"].casefold())
+            or (r["comment"] and ql in r["comment"].casefold())
+        )
+        if hit:
+            out.append(r)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def delete_order(order_id: int) -> list[str]:
+    """Удаляет заказ, его чеки и журнал. Возвращает пути файлов чеков, которые нужно стереть с диска."""
+    with _conn() as c:
+        paths = [r["file_path"] for r in c.execute(
+            "SELECT file_path FROM receipts WHERE order_id = ? AND file_path IS NOT NULL", (order_id,)
+        )]
+        c.execute("DELETE FROM receipts WHERE order_id = ?", (order_id,))
+        c.execute("DELETE FROM order_log WHERE order_id = ?", (order_id,))
+        c.execute("DELETE FROM orders WHERE id = ?", (order_id,))
+        return paths
+
+
+def log_order_event(order_id: int, who: int | None, text: str) -> None:
+    with _conn() as c:
+        c.execute(
+            "INSERT INTO order_log (order_id, who, text, created_at) VALUES (?, ?, ?, ?)",
+            (order_id, who, text, now_local().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+
+
+def list_order_log(order_id: int, limit: int = 5):
+    with _conn() as c:
+        return c.execute(
+            "SELECT * FROM order_log WHERE order_id = ? ORDER BY id DESC LIMIT ?", (order_id, limit)
+        ).fetchall()
+
+
+def stats() -> dict:
+    with _conn() as c:
+        by_status = {r["status"]: r["n"] for r in c.execute("SELECT status, COUNT(*) n FROM orders GROUP BY status")}
+        return {
+            "orders": sum(by_status.values()),
+            "by_status": by_status,
+            "users": c.execute("SELECT COUNT(*) FROM users").fetchone()[0],
+            "receipts": c.execute("SELECT COUNT(*) FROM receipts").fetchone()[0],
+            "revenue_done": c.execute("SELECT COALESCE(SUM(total), 0) FROM orders WHERE status = 'done'").fetchone()[0],
+        }
 
 
 # ---------- пользователи ----------

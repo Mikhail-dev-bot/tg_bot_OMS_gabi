@@ -10,7 +10,7 @@ log = logging.getLogger(__name__)
 
 
 async def to_suppliers(bot: Bot, text: str, reply_markup=None) -> None:
-    for sid in config.SUPPLIER_IDS:
+    for sid in config.STAFF_IDS:
         try:
             await bot.send_message(sid, text, reply_markup=reply_markup)
         except TelegramAPIError as e:
@@ -27,7 +27,7 @@ async def to_user(bot: Bot, user_id: int, text: str) -> None:
 
 async def file_to_suppliers(bot: Bot, file_id: str, caption: str, is_document: bool = False) -> None:
     """Пересылает поставщикам фото (или файл-картинку) чека."""
-    for sid in config.SUPPLIER_IDS:
+    for sid in config.STAFF_IDS:
         try:
             if is_document:
                 await bot.send_document(sid, file_id, caption=caption)

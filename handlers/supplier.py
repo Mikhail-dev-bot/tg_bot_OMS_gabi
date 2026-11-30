@@ -94,6 +94,7 @@ async def change_status(cb: CallbackQuery) -> None:
             pass
         return
 
+    db.log_order_event(oid, cb.from_user.id, f"статус: {utils.STATUS_PLAIN[row['status']]} → {utils.STATUS_PLAIN[new]}")
     db.set_status(oid, new)
     row = db.get_order(oid)
     try:
@@ -104,21 +105,27 @@ async def change_status(cb: CallbackQuery) -> None:
     await notify.to_user(cb.bot, row["user_id"], CLIENT_NOTICES[new].format(id=oid))
 
 
-@router.callback_query(F.data.startswith("rc:"))
-async def show_receipts(cb: CallbackQuery) -> None:
-    oid = int(cb.data.split(":")[1])
+async def send_receipts(bot: Bot, chat_id: int, oid: int) -> bool:
+    """Отправляет чеки заказа в чат. False, если чеков нет."""
     rows = db.list_receipts(oid)
-    if not rows:
-        await safe_answer(cb, "Чек пока не прислан (или удалён по сроку хранения)", show_alert=True)
-        return
-    await safe_answer(cb)
     for r in rows:
         caption = f"Чек по заказу №{oid} · {utils.fmt_created(r['created_at'])}"
         try:
-            await cb.bot.send_photo(cb.message.chat.id, r["file_id"], caption=caption)
+            await bot.send_photo(chat_id, r["file_id"], caption=caption)
         except TelegramAPIError:
             try:
-                await cb.bot.send_document(cb.message.chat.id, r["file_id"], caption=caption)
+                await bot.send_document(chat_id, r["file_id"], caption=caption)
             except TelegramAPIError:
                 if r["file_path"] and os.path.exists(r["file_path"]):
-                    await cb.bot.send_document(cb.message.chat.id, FSInputFile(r["file_path"]), caption=caption)
+                    await bot.send_document(chat_id, FSInputFile(r["file_path"]), caption=caption)
+    return bool(rows)
+
+
+@router.callback_query(F.data.startswith("rc:"))
+async def show_receipts(cb: CallbackQuery) -> None:
+    oid = int(cb.data.split(":")[1])
+    if not db.receipt_count(oid):
+        await safe_answer(cb, "Чек пока не прислан (или удалён по сроку хранения)", show_alert=True)
+        return
+    await safe_answer(cb)
+    await send_receipts(cb.bot, cb.message.chat.id, oid)

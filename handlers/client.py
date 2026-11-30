@@ -27,11 +27,17 @@ class OrderFSM(StatesGroup):
     time = State()
     name = State()
     phone = State()
+    comment = State()
     confirm = State()
 
 
 class ReceiptFSM(StatesGroup):
     waiting = State()
+
+
+class ProfileFSM(StatesGroup):
+    name = State()
+    phone = State()
 
 
 # ---------- общие помощники ----------
@@ -81,7 +87,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         f"{ui.BTN_MY}: ваши заказы"
     )
     if uid in config.STAFF_IDS:
-        text += "\n\nВы вошли как поставщик."
+        text += f"\n\nВы вошли как {'администратор' if uid in config.ADMIN_IDS else 'поставщик'}."
     text += _promos_block()
     await message.answer(text, reply_markup=ui.main_menu(uid))
 
@@ -389,7 +395,10 @@ async def _phone_done(message: Message, state: FSMContext, raw: str) -> None:
         return
     await state.update_data(phone=phone)
     await message.answer("Принято ✅", reply_markup=ui.main_menu(message.from_user.id))
-    await show_confirm(message, state)
+    if (await state.get_data()).get("editing"):
+        await show_confirm(message, state)
+    else:
+        await ask_comment(message, state)
 
 
 @router.message(OrderFSM.phone, F.contact)
@@ -400,6 +409,36 @@ async def phone_contact(message: Message, state: FSMContext) -> None:
 @router.message(OrderFSM.phone, ui.TEXT_INPUT)
 async def phone_text(message: Message, state: FSMContext) -> None:
     await _phone_done(message, state, message.text)
+
+
+# ---------- комментарий к заказу (последний шаг перед подтверждением) ----------
+
+async def ask_comment(target: Message | CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(OrderFSM.comment)
+    has = bool((await state.get_data()).get("comment"))
+    await msg(target).answer(
+        "💬 Добавьте комментарий к заказу (пожелания, надпись, время звонка и т.д.) "
+        "или нажмите кнопку ниже.",
+        reply_markup=ui.comment_kb(has),
+    )
+
+
+@router.message(OrderFSM.comment, ui.TEXT_INPUT)
+async def type_comment(message: Message, state: FSMContext) -> None:
+    try:
+        comment = utils.parse_comment(message.text)
+    except utils.InputError as e:
+        await _error(message, str(e))
+        return
+    await state.update_data(comment=comment)
+    await show_confirm(message, state)
+
+
+@router.callback_query(F.data == "cm:skip")
+async def comment_skip(cb: CallbackQuery, state: FSMContext) -> None:
+    await safe_answer(cb)
+    await state.update_data(comment="")
+    await show_confirm(cb, state)
 
 
 # ---------- подтверждение ----------
@@ -415,6 +454,7 @@ def _summary(data: dict) -> str:
         f"📅 Получение: {d:%d.%m.%Y} в {data['time']}\n"
         f"👤 {data['name']}\n"
         f"📞 {data['phone']}"
+        + (f"\n💬 Комментарий: {data['comment']}" if data.get("comment") else "")
     )
 
 
@@ -463,6 +503,8 @@ async def edit_choice(cb: CallbackQuery, state: FSMContext) -> None:
         await ask_name(cb, state)
     elif what == "phone":
         await ask_phone(cb, state)
+    elif what == "comment":
+        await ask_comment(cb, state)
 
 
 @router.callback_query(F.data == "ord:done")
@@ -486,7 +528,8 @@ async def order_done(cb: CallbackQuery, state: FSMContext) -> None:
     total = sum(q * p for _, q, p in items)
     user = cb.from_user
     order_id = db.create_order(
-        user.id, user.username, items, total, f"{d.isoformat()} {data['time']}", data["name"], data["phone"]
+        user.id, user.username, items, total, f"{d.isoformat()} {data['time']}", data["name"], data["phone"],
+        data.get("comment", ""),
     )
     db.save_user(user.id, data["name"], data["phone"])
     await state.clear()
@@ -607,6 +650,80 @@ async def my_cancel(cb: CallbackQuery) -> None:
         await show_my_orders(cb, cb.from_user.id)
         return
     db.set_status(oid, "cancelled")
+    db.log_order_event(oid, cb.from_user.id, "отменён клиентом")
     await safe_answer(cb, "Заказ отменён")
     await show_my_orders(cb, cb.from_user.id)
     await notify.to_suppliers(cb.bot, f"❌ Клиент отменил заказ №{oid}\n\n" + utils.order_text(db.get_order(oid), True))
+
+
+# ---------- мои данные (профиль) ----------
+# Профиль это одна запись на Telegram ID: ФИО и телефон меняются, а не дублируются.
+# В уже оформленных заказах данные остаются такими, как были при оформлении.
+
+def _profile_text(user_id: int) -> str:
+    u = db.get_user(user_id)
+    name = u["full_name"] if u and u["full_name"] else "не указано"
+    phone = u["phone"] if u and u["phone"] else "не указан"
+    return (
+        "👤 Мои данные\n\n"
+        f"ФИО: {name}\n"
+        f"Телефон: {phone}\n\n"
+        "Эти данные подставляются в новые заказы. В уже оформленных заказах они не меняются."
+    )
+
+
+@router.message(F.text == ui.BTN_PROFILE)
+async def show_profile(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(_profile_text(message.from_user.id), reply_markup=ui.profile_kb())
+
+
+@router.callback_query(F.data.in_({"pf:name", "pf:phone"}))
+async def profile_edit(cb: CallbackQuery, state: FSMContext) -> None:
+    await safe_answer(cb)
+    await state.clear()
+    if cb.data == "pf:name":
+        await state.set_state(ProfileFSM.name)
+        await msg(cb).answer("👤 Напишите новые фамилию и имя, например: Иванов Иван")
+    else:
+        await state.set_state(ProfileFSM.phone)
+        u = db.get_user(cb.from_user.id)
+        await msg(cb).answer(
+            "📞 Отправьте новый номер кнопкой ниже или напишите его, например +7 999 123-45-67",
+            reply_markup=ui.phone_reply(u["phone"] if u and u["phone"] else None),
+        )
+
+
+@router.message(ProfileFSM.name, ui.TEXT_INPUT)
+async def profile_name(message: Message, state: FSMContext) -> None:
+    try:
+        name = utils.parse_name(message.text)
+    except utils.InputError as e:
+        await _error(message, str(e))
+        return
+    db.set_user_name(message.from_user.id, name)
+    await state.clear()
+    await message.answer("✅ ФИО обновлено.", reply_markup=ui.main_menu(message.from_user.id))
+    await message.answer(_profile_text(message.from_user.id), reply_markup=ui.profile_kb())
+
+
+async def _profile_phone_done(message: Message, state: FSMContext, raw: str) -> None:
+    try:
+        phone = utils.parse_phone(raw)
+    except utils.InputError as e:
+        await _error(message, str(e))
+        return
+    db.set_user_phone(message.from_user.id, phone)
+    await state.clear()
+    await message.answer("✅ Телефон обновлён.", reply_markup=ui.main_menu(message.from_user.id))
+    await message.answer(_profile_text(message.from_user.id), reply_markup=ui.profile_kb())
+
+
+@router.message(ProfileFSM.phone, F.contact)
+async def profile_phone_contact(message: Message, state: FSMContext) -> None:
+    await _profile_phone_done(message, state, message.contact.phone_number)
+
+
+@router.message(ProfileFSM.phone, ui.TEXT_INPUT)
+async def profile_phone_text(message: Message, state: FSMContext) -> None:
+    await _profile_phone_done(message, state, message.text)
