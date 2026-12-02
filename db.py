@@ -1,5 +1,6 @@
 """Работа с базой SQLite: пользователи и заказы."""
 import json
+import os
 import secrets
 import sqlite3
 import threading
@@ -94,6 +95,11 @@ def _connect():
         Path(config.DB_PATH).parent.mkdir(parents=True, exist_ok=True)
         con = sqlite3.connect(config.DB_PATH, check_same_thread=False)
         con.row_factory = sqlite3.Row
+        # WAL и таймаут: запись не блокирует чтение, при занятой базе ждём, а не падаем.
+        # Если файловая система не поддерживает WAL, SQLite сам останется в обычном режиме.
+        con.execute("PRAGMA busy_timeout = 5000")
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("PRAGMA synchronous = NORMAL")
         _state.update(path=config.DB_PATH, con=con)
         _products_cache = None
     return _state["con"]
@@ -496,6 +502,62 @@ def list_receipts(order_id: int):
 def receipt_count(order_id: int) -> int:
     with _conn() as c:
         return c.execute("SELECT COUNT(*) FROM receipts WHERE order_id = ?", (order_id,)).fetchone()[0]
+
+
+def count_order_receipts(order_id: int) -> int:
+    with _conn() as c:
+        return c.execute("SELECT COUNT(*) FROM receipts WHERE order_id = ?", (order_id,)).fetchone()[0]
+
+
+def count_active_orders(user_id: int) -> int:
+    with _conn() as c:
+        return c.execute(
+            "SELECT COUNT(*) FROM orders WHERE user_id = ? AND status IN (%s)" % ",".join("?" * len(ACTIVE_STATUSES)),
+            (user_id, *ACTIVE_STATUSES),
+        ).fetchone()[0]
+
+
+# ---------- резервные копии ----------
+
+def _backup_to(path: str) -> None:
+    """Согласованная копия работающей базы (штатный механизм SQLite, а не простое копирование файла)."""
+    dst = sqlite3.connect(path)
+    try:
+        with _lock:
+            _connect().backup(dst)
+    finally:
+        dst.close()
+
+
+def backup_paths() -> list[str]:
+    return [os.path.join(config.BACKUP_DIR, f"orders.bak{i}.db") for i in range(1, config.BACKUP_COUNT + 1)]
+
+
+def backup_if_due(force: bool = False) -> str | None:
+    """Делает копию, если последней нет или она старше BACKUP_EVERY_HOURS. Хранится BACKUP_COUNT копий:
+    bak1 самая свежая, остальные сдвигаются и самая старая затирается."""
+    import time
+
+    paths = backup_paths()
+    os.makedirs(config.BACKUP_DIR, exist_ok=True)
+    if not force and os.path.exists(paths[0]):
+        if time.time() - os.path.getmtime(paths[0]) < config.BACKUP_EVERY_HOURS * 3600:
+            return None
+    tmp = os.path.join(config.BACKUP_DIR, "orders.new.tmp")
+    _backup_to(tmp)
+    for i in range(len(paths) - 1, 0, -1):
+        if os.path.exists(paths[i - 1]):
+            os.replace(paths[i - 1], paths[i])
+    os.replace(tmp, paths[0])
+    return paths[0]
+
+
+def export_snapshot() -> str:
+    """Свежий снимок базы для выгрузки администратору (файл нужно удалить после отправки)."""
+    os.makedirs(config.BACKUP_DIR, exist_ok=True)
+    path = os.path.join(config.BACKUP_DIR, "orders.export.db")
+    _backup_to(path)
+    return path
 
 
 def cleanup_receipts() -> int:

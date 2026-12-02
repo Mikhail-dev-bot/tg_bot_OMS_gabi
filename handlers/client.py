@@ -533,6 +533,15 @@ async def order_done(cb: CallbackQuery, state: FSMContext) -> None:
         await show_cart(cb, state)
         return
 
+    if cb.from_user.id not in config.STAFF_IDS and db.count_active_orders(cb.from_user.id) >= config.MAX_ACTIVE_ORDERS:
+        await safe_answer(
+            cb,
+            f"У вас уже {config.MAX_ACTIVE_ORDERS} активных заказов. Дождитесь выполнения или отмените лишний "
+            "в «📦 Мои заказы».",
+            show_alert=True,
+        )
+        return
+
     total = sum(q * p for _, q, p in items)
     user = cb.from_user
     order_id = db.create_order(
@@ -575,6 +584,9 @@ async def receipt_start(cb: CallbackQuery, state: FSMContext) -> None:
     if row["status"] not in ("new", "confirmed"):
         await safe_answer(cb, "По этому заказу чек уже не нужен", show_alert=True)
         return
+    if db.count_order_receipts(oid) >= config.MAX_RECEIPTS_PER_ORDER:
+        await safe_answer(cb, "По этому заказу уже загружено максимальное число чеков.", show_alert=True)
+        return
     await state.clear()
     await state.set_state(ReceiptFSM.waiting)
     await state.update_data(receipt_order=oid)
@@ -591,6 +603,10 @@ async def _save_receipt(message: Message, state: FSMContext, file_id: str, ext: 
     if not row:
         await state.clear()
         await message.answer("Заказ не найден. Откройте «📦 Мои заказы» и попробуйте ещё раз.")
+        return
+    if row["user_id"] != message.from_user.id or db.count_order_receipts(oid) >= config.MAX_RECEIPTS_PER_ORDER:
+        await state.clear()
+        await message.answer("Чек не принят: достигнут лимит чеков по этому заказу.", reply_markup=ui.main_menu(message.from_user.id))
         return
     # копия файла на постоянном диске (удаляется через RECEIPT_TTL_DAYS дней вместе с записью в базе)
     path = None
@@ -615,18 +631,23 @@ async def _save_receipt(message: Message, state: FSMContext, file_id: str, ext: 
 
 @router.message(ReceiptFSM.waiting, F.photo)
 async def receipt_photo(message: Message, state: FSMContext) -> None:
-    await _save_receipt(message, state, message.photo[-1].file_id, ".jpg", False)
+    photo = message.photo[-1]
+    if (photo.file_size or 0) > config.RECEIPT_MAX_BYTES:
+        await _error(message, f"Файл слишком большой (максимум {config.RECEIPT_MAX_BYTES // 1024 // 1024} МБ).")
+        return
+    await _save_receipt(message, state, photo.file_id, ".jpg", False)
 
 
 @router.message(ReceiptFSM.waiting, F.document)
 async def receipt_document(message: Message, state: FSMContext) -> None:
     doc = message.document
-    if not (doc.mime_type or "").startswith("image/"):
-        await _error(message, "Пришлите фото или скриншот (картинку).")
+    ext = {"image/jpeg": ".jpg", "image/png": ".png"}.get(doc.mime_type or "")
+    if not ext:
+        await _error(message, "Пришлите фото или скриншот (JPG или PNG).")
         return
-    ext = os.path.splitext(doc.file_name or "")[1].lower()
-    if not re.fullmatch(r"\.[a-z0-9]{2,5}", ext):
-        ext = ".jpg"
+    if (doc.file_size or 0) > config.RECEIPT_MAX_BYTES:
+        await _error(message, f"Файл слишком большой (максимум {config.RECEIPT_MAX_BYTES // 1024 // 1024} МБ).")
+        return
     await _save_receipt(message, state, doc.file_id, ext, True)
 
 

@@ -326,6 +326,7 @@ def admin_menu_kb() -> InlineKeyboardMarkup:
             [_b("🔍 Найти заказ", "ad:find")],
             [_b("🕘 Последние 10 заказов", "ad:recent")],
             [_b("📊 Сводка", "ad:stats")],
+            [_b("💾 Выгрузить базу", "ad:backup")],
         ]
     )
 

@@ -53,6 +53,16 @@ TIME_TO = int(os.getenv("TIME_TO", "21"))
 RECEIPT_TTL_DAYS = int(os.getenv("RECEIPT_TTL_DAYS", "30"))
 RECEIPTS_DIR = os.getenv("RECEIPTS_DIR", str(Path(DB_PATH).parent / "receipts"))
 
+# Защита от злоупотреблений
+MAX_ACTIVE_ORDERS = int(os.getenv("MAX_ACTIVE_ORDERS", "5"))        # активных заказов на клиента (сотрудники без лимита)
+MAX_RECEIPTS_PER_ORDER = int(os.getenv("MAX_RECEIPTS_PER_ORDER", "5"))
+RECEIPT_MAX_BYTES = int(os.getenv("RECEIPT_MAX_MB", "5")) * 1024 * 1024
+
+# Резервные копии базы: BACKUP_COUNT штук по кругу, новая раз в BACKUP_EVERY_HOURS часов
+BACKUP_COUNT = int(os.getenv("BACKUP_COUNT", "2"))
+BACKUP_EVERY_HOURS = int(os.getenv("BACKUP_EVERY_HOURS", "24"))
+BACKUP_DIR = os.getenv("BACKUP_DIR", str(Path(DB_PATH).parent / "backups"))
+
 PRICE_IMAGE = BASE_DIR / "assets" / "price.jpg"
 FONT_REGULAR = BASE_DIR / "fonts" / "DejaVuSans.ttf"
 FONT_BOLD = BASE_DIR / "fonts" / "DejaVuSans-Bold.ttf"

@@ -3,6 +3,9 @@ import asyncio
 import logging
 import os
 
+from collections import deque
+from time import monotonic
+
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
@@ -12,7 +15,9 @@ from aiohttp import web
 
 import config
 import db
+import notify
 from handlers import admin, client, products, promos, supplier
+from throttle import Throttle
 
 log = logging.getLogger("bot")
 
@@ -35,7 +40,11 @@ async def start_health_server() -> web.AppRunner | None:
     return runner
 
 
-async def on_error(event: ErrorEvent) -> bool:
+_recent_errors: deque = deque(maxlen=20)
+_last_alert = float("-inf")
+
+
+async def on_error(event: ErrorEvent, bot: Bot) -> bool:
     """Сетевые сбои Telegram и устаревшие нажатия не должны засорять лог страшными трейсбеками."""
     exc = event.exception
     if isinstance(exc, (TelegramNetworkError, TelegramRetryAfter)):
@@ -44,7 +53,46 @@ async def on_error(event: ErrorEvent) -> bool:
         log.info("Устаревшее нажатие кнопки пропущено")
     else:
         log.error("Ошибка в обработчике", exc_info=exc)
+        await _tell_user(event)
+        await _alert_admins(bot, exc)
     return True
+
+
+async def _tell_user(event: ErrorEvent) -> None:
+    """Клиент не должен остаться в тишине, если что-то сломалось."""
+    upd = event.update
+    try:
+        if upd.callback_query:
+            await upd.callback_query.answer()
+            await upd.callback_query.message.answer("⚠️ Что-то пошло не так. Попробуйте ещё раз или нажмите /start.")
+        elif upd.message:
+            await upd.message.answer("⚠️ Что-то пошло не так. Попробуйте ещё раз или нажмите /start.")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _alert_admins(bot: Bot, exc: BaseException) -> None:
+    """3 ошибки за 10 минут: одно сообщение админу, дальше не чаще раза в 30 минут."""
+    global _last_alert
+    now = monotonic()
+    _recent_errors.append(now)
+    recent = [t for t in _recent_errors if now - t < 600]
+    if len(recent) >= 3 and now - _last_alert > 1800:
+        _last_alert = now
+        await notify.to_admins(bot, f"⚠️ В боте повторяются ошибки ({len(recent)} за 10 минут). Последняя: "
+                                    f"{type(exc).__name__}: {str(exc)[:150]}. Подробности в логах Amvera.")
+
+
+async def backup_loop() -> None:
+    """Раз в час проверяет, не пора ли обновить резервную копию базы."""
+    while True:
+        try:
+            path = await asyncio.to_thread(db.backup_if_due)
+            if path:
+                log.info("Резервная копия базы обновлена: %s", path)
+        except Exception:  # noqa: BLE001
+            log.exception("Ошибка резервного копирования")
+        await asyncio.sleep(3600)
 
 
 async def receipts_cleanup_loop() -> None:
@@ -71,17 +119,21 @@ async def main() -> None:
     bot = Bot(config.BOT_TOKEN, session=AiohttpSession(timeout=30))
     dp = Dispatcher(storage=MemoryStorage())
     dp.errors.register(on_error)
+    dp.message.outer_middleware(Throttle(0.6))
+    dp.callback_query.outer_middleware(Throttle(0.3))
     # Сначала роли сотрудников (их кнопки и состояния), клиентский сценарий последним
     dp.include_routers(admin.router, promos.router, products.router, supplier.router, client.router)
 
     await bot.set_my_commands([BotCommand(command="start", description="Главное меню")])
     runner = await start_health_server()
     cleanup = asyncio.create_task(receipts_cleanup_loop())
+    backups = asyncio.create_task(backup_loop())
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         await dp.start_polling(bot)
     finally:
         cleanup.cancel()
+        backups.cancel()
         if runner:
             await runner.cleanup()
         await bot.session.close()

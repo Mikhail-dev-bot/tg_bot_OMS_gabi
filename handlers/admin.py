@@ -3,6 +3,7 @@
 Остальной функционал поставщика и клиента админу доступен как обычно.
 Все изменения записываются в журнал заказа и видны в карточке.
 """
+import asyncio
 import json
 import logging
 import os
@@ -11,7 +12,7 @@ from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, FSInputFile, Message
 
 import db
 import ui
@@ -98,6 +99,18 @@ async def panel_cb(cb: CallbackQuery, state: FSMContext) -> None:
     elif action == "recent":
         await state.clear()
         await show_results(cb, db.list_orders(limit=10, newest_first=True), "Последние заказы")
+    elif action == "backup":
+        path = await asyncio.to_thread(db.export_snapshot)
+        try:
+            await msg(cb).answer_document(
+                FSInputFile(path, filename="orders.db"),
+                caption="💾 Снимок базы. Внутри имена и телефоны клиентов: не пересылайте и удалите после проверки.",
+            )
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
     elif action == "stats":
         s = db.stats()
         labels = utils.STATUS_LABELS
