@@ -21,11 +21,12 @@ BTN_ARCHIVE = "🗂 Все заказы"
 BTN_PRODUCTS = "🛠 Товары и цены"
 BTN_PROMO_MANAGE = "⚙️ Управление акциями"
 BTN_ADMIN = "🛡 Админ-панель"
+BTN_SUPPORT = "🆘 Написать в поддержку"
 BTN_SHARE_PHONE = "📱 Отправить мой номер"
 
 MENU_BUTTONS = {
     BTN_ORDER, BTN_PRICE, BTN_MY, BTN_PROFILE, BTN_PROMO, BTN_ORDERS, BTN_ARCHIVE, BTN_PRODUCTS,
-    BTN_PROMO_MANAGE, BTN_ADMIN,
+    BTN_PROMO_MANAGE, BTN_ADMIN, BTN_SUPPORT,
 }
 # Обычный текстовый ввод: не кнопка меню и не команда (чтобы кнопки меню работали в любом состоянии)
 TEXT_INPUT = F.text & ~F.text.in_(MENU_BUTTONS) & ~F.text.startswith("/")
@@ -40,7 +41,8 @@ def main_menu(user_id: int) -> ReplyKeyboardMarkup:
     row2 = [KeyboardButton(text=BTN_MY), KeyboardButton(text=BTN_PROFILE)]
     if db.active_promos():
         row2.append(KeyboardButton(text=BTN_PROMO))
-    rows = [[KeyboardButton(text=BTN_ORDER), KeyboardButton(text=BTN_PRICE)], row2]
+    rows = [[KeyboardButton(text=BTN_ORDER), KeyboardButton(text=BTN_PRICE)], row2,
+            [KeyboardButton(text=BTN_SUPPORT)]]
     if user_id in config.STAFF_IDS:
         rows.append([KeyboardButton(text=BTN_ORDERS), KeyboardButton(text=BTN_ARCHIVE)])
         rows.append([KeyboardButton(text=BTN_PRODUCTS), KeyboardButton(text=BTN_PROMO_MANAGE)])
@@ -227,6 +229,7 @@ def products_kb(products) -> InlineKeyboardMarkup:
         [_b(("" if p["active"] else "🙈 ") + f"{p['btn']} · {p['price']} ₽", f"pr:{p['id']}")] for p in products
     ]
     rows.append([_b("➕ Добавить товар", "pr:add")])
+    rows.append([_b("📝 Обновить цены списком", "pr:bulk")])
     rows.append([_b("🖼 Картинки прайса", "pr:photo")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -255,12 +258,29 @@ def price_images_kb(images, default_exists: bool, default_visible: bool) -> Inli
     rows = []
     if default_exists:
         rows.append([_b("🙈 Скрыть исходную" if default_visible else "👁 Показать исходную", "pr:imgdef")])
-    for n, img in enumerate(images, 1):
-        rows.append([_b(f"🗑 Удалить картинку {n}", f"pr:imgdel:{img['id']}")])
+    if default_visible or images:
+        rows.append([_b("🗑 Удалить картинки (выбрать)", "pr:imgmgr")])
     rows.append([_b("➕ Добавить картинку", "pr:imgadd")])
     rows.append([_b("👁 Как видит клиент", "pr:imgview")])
     rows.append([_b("⬅️ К товарам", "pr:list")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def bulk_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [_b("✅ Применить", "pr:bulkyes")],
+            [_b("✏️ Ввести заново", "pr:bulk"), _b("⬅️ Отмена", "pr:list")],
+        ]
+    )
+
+
+def image_delete_kb(data: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[_b("🗑 Удалить эту картинку", data)]])
+
+
+def support_reply_kb(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[_b("✉️ Ответить клиенту", f"sp:r:{user_id}")]])
 
 
 # ---------- акции (для поставщика) ----------

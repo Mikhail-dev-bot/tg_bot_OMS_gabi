@@ -185,6 +185,48 @@ def parse_price(text: str) -> int:
     return int(t)
 
 
+_BULK_LINE = re.compile(r"^(.+?)\s*[-–—:=]?\s*(\d+)\s*(?:₽|руб\.?|р\.?)?$", re.I)
+_BULK_ALL = re.compile(r"^(?:все|всё|всем|all)\s*([+-])\s*(\d+)\s*(%?)$", re.I)
+
+
+def parse_bulk_prices(text: str, products) -> tuple[list[tuple], list[str]]:
+    """Групповое обновление цен.
+
+    Строки: «Малина 400», «Малина - 400», «Малина: 400 ₽» или «все +10%» / «все -5%» / «все +20».
+    Возвращает (изменения [(товар, новая_цена)], непонятые строки).
+    """
+    changes: dict[int, tuple] = {}
+    bad: list[str] = []
+    by_name = {p["name"].casefold(): p for p in products}
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = _BULK_ALL.match(line)
+        if m:
+            sign, val, pct = (1 if m.group(1) == "+" else -1), int(m.group(2)), m.group(3)
+            for p in products:
+                cur = changes.get(p["id"], (p, p["price"]))[1]
+                new = round(cur * (1 + sign * val / 100)) if pct else cur + sign * val
+                new = max(1, min(new, 1_000_000))
+                changes[p["id"]] = (p, new)
+            continue
+        m = _BULK_LINE.match(line)
+        if not m:
+            bad.append(line)
+            continue
+        key, price = m.group(1).strip().casefold(), int(m.group(2))
+        p = by_name.get(key)
+        if p is None:  # допускаем неполное название, если оно однозначное
+            cand = [x for k, x in by_name.items() if key in k]
+            p = cand[0] if len(cand) == 1 else None
+        if p is None or not (1 <= price <= 1_000_000):
+            bad.append(line)
+            continue
+        changes[p["id"]] = (p, price)
+    return [(p, new) for p, new in changes.values() if new != p["price"]], bad
+
+
 def parse_any_date(text: str) -> date:
     """Дата окончания акции: сегодня или позже (без ограничения в 2 дня)."""
     m = re.fullmatch(r"\s*(\d{1,2})[./\-](\d{1,2})(?:[./\-](\d{2}|\d{4}))?\s*", text or "")

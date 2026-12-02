@@ -35,6 +35,14 @@ class ReceiptFSM(StatesGroup):
     waiting = State()
 
 
+class SupportFSM(StatesGroup):
+    text = State()
+
+
+_support_last: dict[int, float] = {}  # анти-спам: не чаще раза в 20 секунд
+SUPPORT_MAX = 1000
+
+
 class ProfileFSM(StatesGroup):
     name = State()
     phone = State()
@@ -670,6 +678,53 @@ def _profile_text(user_id: int) -> str:
         f"Телефон: {phone}\n\n"
         "Эти данные подставляются в новые заказы. В уже оформленных заказах они не меняются."
     )
+
+
+@router.message(F.text == ui.BTN_SUPPORT)
+async def support_start(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(SupportFSM.text)
+    await message.answer(
+        "🆘 Опишите вопрос или проблему одним сообщением, оно сразу уйдёт администратору. "
+        "Ответ придёт сюда, в бот.",
+        reply_markup=ui.cancel_kb("sup:cancel"),
+    )
+
+
+@router.callback_query(F.data == "sup:cancel")
+async def support_cancel(cb: CallbackQuery, state: FSMContext) -> None:
+    await safe_answer(cb)
+    await state.clear()
+    await msg(cb).answer("Отменено.", reply_markup=ui.main_menu(cb.from_user.id))
+
+
+@router.message(SupportFSM.text, ui.TEXT_INPUT)
+async def support_send(message: Message, state: FSMContext) -> None:
+    text = message.text.strip()
+    if len(text) > SUPPORT_MAX:
+        await message.answer(f"⚠️ Слишком длинно ({len(text)}). Сократите до {SUPPORT_MAX} символов.")
+        return
+    uid = message.from_user.id
+    now = time.monotonic()
+    if now - _support_last.get(uid, -999) < 20:
+        await message.answer("⏳ Подождите несколько секунд перед следующим сообщением.")
+        return
+    u = db.get_user(uid)
+    name = (u["full_name"] if u and u["full_name"] else message.from_user.full_name) or "без имени"
+    phone = u["phone"] if u and u["phone"] else "не указан"
+    tag = f"@{message.from_user.username}" if message.from_user.username else "без @username"
+    sent = await notify.to_admins(
+        message.bot,
+        f"🆘 Обращение в поддержку\n\nОт: {name} ({tag})\nTelegram ID: {uid}\nТелефон: {phone}\n\n{text}",
+        ui.support_reply_kb(uid),
+    )
+    await state.clear()
+    if sent:
+        _support_last[uid] = now
+        await message.answer("✅ Сообщение отправлено администратору. Ответ придёт сюда.",
+                             reply_markup=ui.main_menu(uid))
+    else:
+        await message.answer("⚠️ Не получилось отправить, попробуйте чуть позже.", reply_markup=ui.main_menu(uid))
 
 
 @router.message(F.text == ui.BTN_PROFILE)
