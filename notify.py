@@ -18,6 +18,18 @@ async def to_suppliers(bot: Bot, text: str, reply_markup=None) -> None:
             log.warning("Не удалось отправить сообщение поставщику %s: %s", sid, e)
 
 
+async def to_admins(bot: Bot, text: str, reply_markup=None) -> int:
+    """Сообщение администраторам (если админы не заданы, то поставщикам). Возвращает, скольким дошло."""
+    sent = 0
+    for aid in (config.ADMIN_IDS or config.STAFF_IDS):
+        try:
+            await bot.send_message(aid, text, reply_markup=reply_markup)
+            sent += 1
+        except TelegramAPIError as e:
+            log.warning("Не удалось отправить сообщение админу %s: %s", aid, e)
+    return sent
+
+
 async def to_user(bot: Bot, user_id: int, text: str) -> None:
     try:
         await bot.send_message(user_id, text)

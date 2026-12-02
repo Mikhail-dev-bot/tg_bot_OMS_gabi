@@ -1,15 +1,18 @@
 """Поставщик: редактор товаров и цен, картинка прайса."""
+import logging
+
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, FSInputFile, Message
 
 import config
 import db
 import ui
 import utils
 from filters import IsSupplier
-from tgutil import render, safe_answer, send_price_images
+from tgutil import msg, render, safe_answer, send_price_images
 
 router = Router()
 router.message.filter(IsSupplier())
@@ -22,6 +25,7 @@ class ProductFSM(StatesGroup):
     edit_price = State()
     edit_name = State()
     photo = State()
+    bulk = State()
 
 
 def _list_text() -> str:
@@ -149,6 +153,41 @@ async def products_cb(cb: CallbackQuery, state: FSMContext) -> None:
     elif action == "imgdel":
         db.delete_price_image(int(parts[2]))
         await show_images(cb, "Картинка удалена.")
+    elif action == "imgmgr":
+        await state.clear()
+        await _send_image_manager(cb)
+    elif action == "imgx":  # удаление с превью: кнопка под самой картинкой
+        what = parts[2]
+        if what == "def":
+            db.set_setting("price_default_hidden", "1")
+        else:
+            db.delete_price_image(int(what))
+        try:
+            await msg(cb).edit_caption(caption="🗑 Удалена", reply_markup=None)
+        except TelegramAPIError:
+            pass
+    elif action == "bulk":
+        await state.clear()
+        await state.set_state(ProductFSM.bulk)
+        lines = "\n".join(f"{p['name']} - {p['price']}" for p in db.list_products(active_only=False))
+        await render(
+            cb,
+            "📝 Обновление цен списком\n\n"
+            "Скопируйте список ниже, поменяйте нужные цены и отправьте одним сообщением. "
+            "Строки, которые не менялись, можно убрать.\n\n"
+            "Ещё можно сразу всем: «все +10%», «все -5%» или «все +20» (в рублях).\n\n" + lines,
+            ui.cancel_kb("pr:list"),
+        )
+    elif action == "bulkyes":
+        changes = (await state.get_data()).get("bulk") or []
+        n = 0
+        for pid, price in changes:
+            if db.get_product(pid):
+                db.set_product_price(pid, price)
+                n += 1
+        await state.clear()
+        await render(cb, f"✅ Цены обновлены: {n}. Новые заказы считаются по ним, старые не меняются.",
+                     ui.products_kb(db.list_products(active_only=False)))
     elif action == "imgdef":
         hidden = db.get_setting("price_default_hidden") == "1"
         db.set_setting("price_default_hidden", "" if hidden else "1")
@@ -156,6 +195,43 @@ async def products_cb(cb: CallbackQuery, state: FSMContext) -> None:
     elif action == "imgview":
         if not await send_price_images(cb.message, "Так видит клиент"):
             await cb.message.answer("Картинок прайса нет: клиент увидит только текст с ценами.")
+
+
+async def _send_image_manager(cb: CallbackQuery) -> None:
+    """Каждая картинка присылается отдельно с кнопкой удаления под ней, чтобы выбирать глазами."""
+    m = msg(cb)
+    sent = 0
+    if config.PRICE_IMAGE.exists() and db.get_setting("price_default_hidden") != "1":
+        await m.answer_photo(FSInputFile(config.PRICE_IMAGE), caption="Исходная картинка",
+                             reply_markup=ui.image_delete_kb("pr:imgx:def"))
+        sent += 1
+    for n, img in enumerate(db.list_price_images(), 1):
+        try:
+            await m.answer_photo(img["file_id"], caption=f"Картинка {n}",
+                                 reply_markup=ui.image_delete_kb(f"pr:imgx:{img['id']}"))
+            sent += 1
+        except TelegramAPIError as e:
+            logging.getLogger(__name__).warning("Картинка прайса %s не показана: %s", img["id"], e)
+            await m.answer(f"Картинка {n} недоступна в Telegram.", reply_markup=ui.image_delete_kb(f"pr:imgx:{img['id']}"))
+    if not sent:
+        await show_images(cb, "Картинок для удаления нет.")
+        return
+    await m.answer("Нажмите «🗑» под картинкой, которую нужно убрать.", reply_markup=ui.cancel_kb("pr:photo"))
+
+
+@router.message(ProductFSM.bulk, ui.TEXT_INPUT)
+async def bulk_text(message: Message, state: FSMContext) -> None:
+    products = db.list_products(active_only=False)
+    changes, bad = utils.parse_bulk_prices(message.text, products)
+    if not changes:
+        extra = ("\n\nНе поняты строки:\n" + "\n".join(bad)) if bad else ""
+        await message.answer("Изменений цен нет. Проверьте названия и цены." + extra)
+        return
+    await state.update_data(bulk=[[p["id"], new] for p, new in changes])
+    text = "Будут изменены цены:\n\n" + "\n".join(f"{p['name']}: {p['price']} → {new} ₽" for p, new in changes)
+    if bad:
+        text += "\n\n⚠️ Не поняты и пропущены:\n" + "\n".join(bad)
+    await message.answer(text, reply_markup=ui.bulk_confirm_kb())
 
 
 @router.message(ProductFSM.add_name, ui.TEXT_INPUT)

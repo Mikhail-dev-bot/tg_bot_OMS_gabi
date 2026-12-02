@@ -3,14 +3,16 @@
 Остальной функционал поставщика и клиента админу доступен как обычно.
 Все изменения записываются в журнал заказа и видны в карточке.
 """
+import asyncio
 import json
 import logging
 import os
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, FSInputFile, Message
 
 import db
 import ui
@@ -42,6 +44,7 @@ PROMPTS = {
 class AdminFSM(StatesGroup):
     find = State()
     edit = State()
+    reply = State()
 
 
 def _log(oid: int, admin_id: int, text: str) -> None:
@@ -96,6 +99,18 @@ async def panel_cb(cb: CallbackQuery, state: FSMContext) -> None:
     elif action == "recent":
         await state.clear()
         await show_results(cb, db.list_orders(limit=10, newest_first=True), "Последние заказы")
+    elif action == "backup":
+        path = await asyncio.to_thread(db.export_snapshot)
+        try:
+            await msg(cb).answer_document(
+                FSInputFile(path, filename="orders.db"),
+                caption="💾 Снимок базы. Внутри имена и телефоны клиентов: не пересылайте и удалите после проверки.",
+            )
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
     elif action == "stats":
         s = db.stats()
         labels = utils.STATUS_LABELS
@@ -109,6 +124,31 @@ async def panel_cb(cb: CallbackQuery, state: FSMContext) -> None:
             f"Чеков на хранении: {s['receipts']}",
             ui.cancel_kb("ad:menu"),
         )
+
+
+@router.callback_query(F.data.startswith("sp:r:"))
+async def support_reply_start(cb: CallbackQuery, state: FSMContext) -> None:
+    await safe_answer(cb)
+    uid = int(cb.data.split(":")[2])
+    await state.clear()
+    await state.set_state(AdminFSM.reply)
+    await state.update_data(reply_uid=uid)
+    await msg(cb).answer(f"✉️ Напишите ответ клиенту (Telegram ID {uid}):", reply_markup=ui.cancel_kb("ad:menu"))
+
+
+@router.message(AdminFSM.reply, ui.TEXT_INPUT)
+async def support_reply_send(message: Message, state: FSMContext) -> None:
+    uid = (await state.get_data()).get("reply_uid")
+    if not uid:
+        await state.clear()
+        return
+    try:
+        await message.bot.send_message(uid, "💬 Ответ поддержки:\n\n" + message.text.strip())
+    except TelegramAPIError as e:
+        await message.answer(f"⚠️ Не доставлено: {e}")
+        return
+    await state.clear()
+    await message.answer("✅ Ответ отправлен клиенту.")
 
 
 @router.message(AdminFSM.find, ui.TEXT_INPUT)

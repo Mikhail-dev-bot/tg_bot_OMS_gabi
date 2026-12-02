@@ -1,7 +1,9 @@
 """Работа с базой SQLite: пользователи и заказы."""
 import json
+import os
 import secrets
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -78,15 +80,46 @@ CREATE TABLE IF NOT EXISTS price_images (
 ACTIVE_STATUSES = ("new", "confirmed")
 
 
+# Одно постоянное соединение на весь процесс: не тратим CPU на открытие файла при каждом запросе.
+# Замок нужен, потому что очистка чеков работает в отдельном потоке.
+_lock = threading.RLock()
+_state: dict = {"path": None, "con": None}
+_products_cache: list | None = None
+
+
+def _connect():
+    global _products_cache
+    if _state["con"] is None or _state["path"] != config.DB_PATH:
+        if _state["con"] is not None:
+            _state["con"].close()
+        Path(config.DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(config.DB_PATH, check_same_thread=False)
+        con.row_factory = sqlite3.Row
+        # WAL и таймаут: запись не блокирует чтение, при занятой базе ждём, а не падаем.
+        # Если файловая система не поддерживает WAL, SQLite сам останется в обычном режиме.
+        con.execute("PRAGMA busy_timeout = 5000")
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("PRAGMA synchronous = NORMAL")
+        _state.update(path=config.DB_PATH, con=con)
+        _products_cache = None
+    return _state["con"]
+
+
 @contextmanager
 def _conn():
-    con = sqlite3.connect(config.DB_PATH)
-    con.row_factory = sqlite3.Row
-    try:
-        yield con
-        con.commit()
-    finally:
-        con.close()
+    with _lock:
+        con = _connect()
+        try:
+            yield con
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+
+
+def _invalidate_products() -> None:
+    global _products_cache
+    _products_cache = None
 
 
 def init() -> None:
@@ -110,6 +143,7 @@ def init() -> None:
         for r in c.execute("SELECT id FROM orders WHERE uid IS NULL OR uid = ''").fetchall():
             c.execute("UPDATE orders SET uid = ? WHERE id = ?", (_new_uid(c), r["id"]))
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_uid ON orders(uid)")
+        _invalidate_products()
         # перенос картинки из прошлой версии (там была одна заменяемая картинка прайса)
         old = c.execute("SELECT value FROM settings WHERE key = 'price_photo'").fetchone()
         if old and old["value"]:
@@ -279,6 +313,34 @@ def delete_order(order_id: int) -> list[str]:
         return paths
 
 
+def erase_user(user_id: int):
+    """«Удалить мои данные». Возвращает None, если у клиента есть активные заказы (их ещё выполняют),
+    иначе пути файлов чеков для удаления с диска.
+
+    Профиль и чеки удаляются, а в старых заказах имя, телефон, @username и комментарий обезличиваются:
+    сами заказы (состав, суммы, даты) остаются в учёте без привязки к человеку."""
+    if count_active_orders(user_id):
+        return None
+    with _conn() as c:
+        ids = [r["id"] for r in c.execute("SELECT id FROM orders WHERE user_id = ?", (user_id,))]
+        paths = [r["file_path"] for r in c.execute(
+            "SELECT file_path FROM receipts WHERE user_id = ? AND file_path IS NOT NULL", (user_id,)
+        )]
+        c.execute("DELETE FROM receipts WHERE user_id = ?", (user_id,))
+        for oid in ids:
+            c.execute("DELETE FROM order_log WHERE order_id = ?", (oid,))
+            c.execute(
+                "UPDATE orders SET full_name = 'Данные удалены', phone = '', username = NULL, comment = NULL, "
+                "user_id = 0 WHERE id = ?", (oid,)
+            )
+            c.execute(
+                "INSERT INTO order_log (order_id, who, text, created_at) VALUES (?, NULL, ?, ?)",
+                (oid, "данные клиента удалены по его просьбе", now_local().strftime("%Y-%m-%d %H:%M:%S")),
+            )
+        c.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+    return paths
+
+
 def log_order_event(order_id: int, who: int | None, text: str) -> None:
     with _conn() as c:
         c.execute(
@@ -322,14 +384,21 @@ def list_user_ids() -> list[int]:
 # ---------- товары ----------
 
 def list_products(active_only: bool = True):
-    sql = "SELECT * FROM products" + (" WHERE active = 1" if active_only else "") + " ORDER BY sort, id"
-    with _conn() as c:
-        return c.execute(sql).fetchall()
+    """Товары читаются из памяти: корзина и меню обращаются к ним постоянно. Кэш сбрасывается при любой правке."""
+    global _products_cache
+    with _lock:
+        if _products_cache is None:
+            with _conn() as c:
+                _products_cache = c.execute("SELECT * FROM products ORDER BY sort, id").fetchall()
+        rows = _products_cache
+    return [p for p in rows if p["active"]] if active_only else list(rows)
 
 
 def get_product(product_id: int):
-    with _conn() as c:
-        return c.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+    for p in list_products(active_only=False):
+        if p["id"] == product_id:
+            return p
+    return None
 
 
 def add_product(name: str, price: int) -> int:
@@ -338,27 +407,32 @@ def add_product(name: str, price: int) -> int:
         cur = c.execute(
             "INSERT INTO products (name, btn, price, sort) VALUES (?, ?, ?, ?)", (name, name[:30], price, nxt)
         )
+        _invalidate_products()
         return cur.lastrowid
 
 
 def set_product_price(product_id: int, price: int) -> None:
     with _conn() as c:
         c.execute("UPDATE products SET price = ? WHERE id = ?", (price, product_id))
+        _invalidate_products()
 
 
 def set_product_name(product_id: int, name: str) -> None:
     with _conn() as c:
         c.execute("UPDATE products SET name = ?, btn = ? WHERE id = ?", (name, name[:30], product_id))
+        _invalidate_products()
 
 
 def set_product_active(product_id: int, active: bool) -> None:
     with _conn() as c:
         c.execute("UPDATE products SET active = ? WHERE id = ?", (1 if active else 0, product_id))
+        _invalidate_products()
 
 
 def delete_product(product_id: int) -> None:
     with _conn() as c:
         c.execute("DELETE FROM products WHERE id = ?", (product_id,))
+        _invalidate_products()
 
 
 # ---------- настройки ----------
@@ -456,6 +530,62 @@ def list_receipts(order_id: int):
 def receipt_count(order_id: int) -> int:
     with _conn() as c:
         return c.execute("SELECT COUNT(*) FROM receipts WHERE order_id = ?", (order_id,)).fetchone()[0]
+
+
+def count_order_receipts(order_id: int) -> int:
+    with _conn() as c:
+        return c.execute("SELECT COUNT(*) FROM receipts WHERE order_id = ?", (order_id,)).fetchone()[0]
+
+
+def count_active_orders(user_id: int) -> int:
+    with _conn() as c:
+        return c.execute(
+            "SELECT COUNT(*) FROM orders WHERE user_id = ? AND status IN (%s)" % ",".join("?" * len(ACTIVE_STATUSES)),
+            (user_id, *ACTIVE_STATUSES),
+        ).fetchone()[0]
+
+
+# ---------- резервные копии ----------
+
+def _backup_to(path: str) -> None:
+    """Согласованная копия работающей базы (штатный механизм SQLite, а не простое копирование файла)."""
+    dst = sqlite3.connect(path)
+    try:
+        with _lock:
+            _connect().backup(dst)
+    finally:
+        dst.close()
+
+
+def backup_paths() -> list[str]:
+    return [os.path.join(config.BACKUP_DIR, f"orders.bak{i}.db") for i in range(1, config.BACKUP_COUNT + 1)]
+
+
+def backup_if_due(force: bool = False) -> str | None:
+    """Делает копию, если последней нет или она старше BACKUP_EVERY_HOURS. Хранится BACKUP_COUNT копий:
+    bak1 самая свежая, остальные сдвигаются и самая старая затирается."""
+    import time
+
+    paths = backup_paths()
+    os.makedirs(config.BACKUP_DIR, exist_ok=True)
+    if not force and os.path.exists(paths[0]):
+        if time.time() - os.path.getmtime(paths[0]) < config.BACKUP_EVERY_HOURS * 3600:
+            return None
+    tmp = os.path.join(config.BACKUP_DIR, "orders.new.tmp")
+    _backup_to(tmp)
+    for i in range(len(paths) - 1, 0, -1):
+        if os.path.exists(paths[i - 1]):
+            os.replace(paths[i - 1], paths[i])
+    os.replace(tmp, paths[0])
+    return paths[0]
+
+
+def export_snapshot() -> str:
+    """Свежий снимок базы для выгрузки администратору (файл нужно удалить после отправки)."""
+    os.makedirs(config.BACKUP_DIR, exist_ok=True)
+    path = os.path.join(config.BACKUP_DIR, "orders.export.db")
+    _backup_to(path)
+    return path
 
 
 def cleanup_receipts() -> int:

@@ -35,6 +35,14 @@ class ReceiptFSM(StatesGroup):
     waiting = State()
 
 
+class SupportFSM(StatesGroup):
+    text = State()
+
+
+_support_last: dict[int, float] = {}  # анти-спам: не чаще раза в 20 секунд
+SUPPORT_MAX = 1000
+
+
 class ProfileFSM(StatesGroup):
     name = State()
     phone = State()
@@ -525,6 +533,15 @@ async def order_done(cb: CallbackQuery, state: FSMContext) -> None:
         await show_cart(cb, state)
         return
 
+    if cb.from_user.id not in config.STAFF_IDS and db.count_active_orders(cb.from_user.id) >= config.MAX_ACTIVE_ORDERS:
+        await safe_answer(
+            cb,
+            f"У вас уже {config.MAX_ACTIVE_ORDERS} активных заказов. Дождитесь выполнения или отмените лишний "
+            "в «📦 Мои заказы».",
+            show_alert=True,
+        )
+        return
+
     total = sum(q * p for _, q, p in items)
     user = cb.from_user
     order_id = db.create_order(
@@ -567,6 +584,9 @@ async def receipt_start(cb: CallbackQuery, state: FSMContext) -> None:
     if row["status"] not in ("new", "confirmed"):
         await safe_answer(cb, "По этому заказу чек уже не нужен", show_alert=True)
         return
+    if db.count_order_receipts(oid) >= config.MAX_RECEIPTS_PER_ORDER:
+        await safe_answer(cb, "По этому заказу уже загружено максимальное число чеков.", show_alert=True)
+        return
     await state.clear()
     await state.set_state(ReceiptFSM.waiting)
     await state.update_data(receipt_order=oid)
@@ -583,6 +603,10 @@ async def _save_receipt(message: Message, state: FSMContext, file_id: str, ext: 
     if not row:
         await state.clear()
         await message.answer("Заказ не найден. Откройте «📦 Мои заказы» и попробуйте ещё раз.")
+        return
+    if row["user_id"] != message.from_user.id or db.count_order_receipts(oid) >= config.MAX_RECEIPTS_PER_ORDER:
+        await state.clear()
+        await message.answer("Чек не принят: достигнут лимит чеков по этому заказу.", reply_markup=ui.main_menu(message.from_user.id))
         return
     # копия файла на постоянном диске (удаляется через RECEIPT_TTL_DAYS дней вместе с записью в базе)
     path = None
@@ -607,18 +631,23 @@ async def _save_receipt(message: Message, state: FSMContext, file_id: str, ext: 
 
 @router.message(ReceiptFSM.waiting, F.photo)
 async def receipt_photo(message: Message, state: FSMContext) -> None:
-    await _save_receipt(message, state, message.photo[-1].file_id, ".jpg", False)
+    photo = message.photo[-1]
+    if (photo.file_size or 0) > config.RECEIPT_MAX_BYTES:
+        await _error(message, f"Файл слишком большой (максимум {config.RECEIPT_MAX_BYTES // 1024 // 1024} МБ).")
+        return
+    await _save_receipt(message, state, photo.file_id, ".jpg", False)
 
 
 @router.message(ReceiptFSM.waiting, F.document)
 async def receipt_document(message: Message, state: FSMContext) -> None:
     doc = message.document
-    if not (doc.mime_type or "").startswith("image/"):
-        await _error(message, "Пришлите фото или скриншот (картинку).")
+    ext = {"image/jpeg": ".jpg", "image/png": ".png"}.get(doc.mime_type or "")
+    if not ext:
+        await _error(message, "Пришлите фото или скриншот (JPG или PNG).")
         return
-    ext = os.path.splitext(doc.file_name or "")[1].lower()
-    if not re.fullmatch(r"\.[a-z0-9]{2,5}", ext):
-        ext = ".jpg"
+    if (doc.file_size or 0) > config.RECEIPT_MAX_BYTES:
+        await _error(message, f"Файл слишком большой (максимум {config.RECEIPT_MAX_BYTES // 1024 // 1024} МБ).")
+        return
     await _save_receipt(message, state, doc.file_id, ext, True)
 
 
@@ -672,10 +701,107 @@ def _profile_text(user_id: int) -> str:
     )
 
 
+@router.message(F.text == ui.BTN_SUPPORT)
+async def support_start(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(SupportFSM.text)
+    await message.answer(
+        "🆘 Опишите вопрос или проблему одним сообщением, оно сразу уйдёт администратору. "
+        "Ответ придёт сюда, в бот.",
+        reply_markup=ui.cancel_kb("sup:cancel"),
+    )
+
+
+@router.callback_query(F.data == "sup:cancel")
+async def support_cancel(cb: CallbackQuery, state: FSMContext) -> None:
+    await safe_answer(cb)
+    await state.clear()
+    await msg(cb).answer("Отменено.", reply_markup=ui.main_menu(cb.from_user.id))
+
+
+@router.message(SupportFSM.text, ui.TEXT_INPUT)
+async def support_send(message: Message, state: FSMContext) -> None:
+    text = message.text.strip()
+    if len(text) > SUPPORT_MAX:
+        await message.answer(f"⚠️ Слишком длинно ({len(text)}). Сократите до {SUPPORT_MAX} символов.")
+        return
+    uid = message.from_user.id
+    now = time.monotonic()
+    if now - _support_last.get(uid, -999) < 20:
+        await message.answer("⏳ Подождите несколько секунд перед следующим сообщением.")
+        return
+    u = db.get_user(uid)
+    name = (u["full_name"] if u and u["full_name"] else message.from_user.full_name) or "без имени"
+    phone = u["phone"] if u and u["phone"] else "не указан"
+    tag = f"@{message.from_user.username}" if message.from_user.username else "без @username"
+    sent = await notify.to_admins(
+        message.bot,
+        f"🆘 Обращение в поддержку\n\nОт: {name} ({tag})\nTelegram ID: {uid}\nТелефон: {phone}\n\n{text}",
+        ui.support_reply_kb(uid),
+    )
+    await state.clear()
+    if sent:
+        _support_last[uid] = now
+        await message.answer("✅ Сообщение отправлено администратору. Ответ придёт сюда.",
+                             reply_markup=ui.main_menu(uid))
+    else:
+        await message.answer("⚠️ Не получилось отправить, попробуйте чуть позже.", reply_markup=ui.main_menu(uid))
+
+
 @router.message(F.text == ui.BTN_PROFILE)
 async def show_profile(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(_profile_text(message.from_user.id), reply_markup=ui.profile_kb())
+
+
+@router.callback_query(F.data == "pf:del")
+async def profile_delete_ask(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    active = db.count_active_orders(cb.from_user.id)
+    if active:
+        await safe_answer(
+            cb,
+            f"У вас есть активные заказы ({active}). Данные можно удалить после их выполнения или отмены.",
+            show_alert=True,
+        )
+        return
+    await safe_answer(cb)
+    await render(
+        cb,
+        "🗑 Удалить ваши данные?\n\n"
+        "Будут удалены ФИО и телефон из профиля и ваши чеки. В прошлых заказах имя, телефон, @username и "
+        "комментарии будут стёрты, а сами заказы (состав и суммы) останутся в учёте без привязки к вам.\n\n"
+        "Сообщения, которые уже пришли поставщику в Telegram, бот удалить не может. "
+        "Отменить удаление нельзя.",
+        ui.confirm_delete_kb("pf:delyes", "pf:back"),
+    )
+
+
+@router.callback_query(F.data == "pf:back")
+async def profile_back(cb: CallbackQuery, state: FSMContext) -> None:
+    await safe_answer(cb)
+    await state.clear()
+    await render(cb, _profile_text(cb.from_user.id), ui.profile_kb())
+
+
+@router.callback_query(F.data == "pf:delyes")
+async def profile_delete_do(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    paths = db.erase_user(cb.from_user.id)
+    if paths is None:
+        await safe_answer(cb, "Есть активные заказы: сначала дождитесь их выполнения или отмените.", show_alert=True)
+        return
+    for path in paths:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    await safe_answer(cb)
+    await render(cb, "✅ Ваши данные удалены.")
+    await msg(cb).answer(
+        "Если захотите заказать снова, нажмите «🛒 Заказ»: бот попросит ФИО и телефон заново.",
+        reply_markup=ui.main_menu(cb.from_user.id),
+    )
 
 
 @router.callback_query(F.data.in_({"pf:name", "pf:phone"}))
