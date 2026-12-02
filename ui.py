@@ -185,7 +185,11 @@ def comment_kb(has_comment: bool) -> InlineKeyboardMarkup:
 
 def profile_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        inline_keyboard=[[_b("✏️ Изменить ФИО", "pf:name")], [_b("✏️ Изменить телефон", "pf:phone")]]
+        inline_keyboard=[
+            [_b("✏️ Изменить ФИО", "pf:name")],
+            [_b("✏️ Изменить телефон", "pf:phone")],
+            [_b("🗑 Удалить мои данные", "pf:del")],
+        ]
     )
 
 

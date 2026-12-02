@@ -313,6 +313,34 @@ def delete_order(order_id: int) -> list[str]:
         return paths
 
 
+def erase_user(user_id: int):
+    """«Удалить мои данные». Возвращает None, если у клиента есть активные заказы (их ещё выполняют),
+    иначе пути файлов чеков для удаления с диска.
+
+    Профиль и чеки удаляются, а в старых заказах имя, телефон, @username и комментарий обезличиваются:
+    сами заказы (состав, суммы, даты) остаются в учёте без привязки к человеку."""
+    if count_active_orders(user_id):
+        return None
+    with _conn() as c:
+        ids = [r["id"] for r in c.execute("SELECT id FROM orders WHERE user_id = ?", (user_id,))]
+        paths = [r["file_path"] for r in c.execute(
+            "SELECT file_path FROM receipts WHERE user_id = ? AND file_path IS NOT NULL", (user_id,)
+        )]
+        c.execute("DELETE FROM receipts WHERE user_id = ?", (user_id,))
+        for oid in ids:
+            c.execute("DELETE FROM order_log WHERE order_id = ?", (oid,))
+            c.execute(
+                "UPDATE orders SET full_name = 'Данные удалены', phone = '', username = NULL, comment = NULL, "
+                "user_id = 0 WHERE id = ?", (oid,)
+            )
+            c.execute(
+                "INSERT INTO order_log (order_id, who, text, created_at) VALUES (?, NULL, ?, ?)",
+                (oid, "данные клиента удалены по его просьбе", now_local().strftime("%Y-%m-%d %H:%M:%S")),
+            )
+        c.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+    return paths
+
+
 def log_order_event(order_id: int, who: int | None, text: str) -> None:
     with _conn() as c:
         c.execute(

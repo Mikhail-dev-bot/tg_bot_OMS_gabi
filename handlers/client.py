@@ -754,6 +754,56 @@ async def show_profile(message: Message, state: FSMContext) -> None:
     await message.answer(_profile_text(message.from_user.id), reply_markup=ui.profile_kb())
 
 
+@router.callback_query(F.data == "pf:del")
+async def profile_delete_ask(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    active = db.count_active_orders(cb.from_user.id)
+    if active:
+        await safe_answer(
+            cb,
+            f"У вас есть активные заказы ({active}). Данные можно удалить после их выполнения или отмены.",
+            show_alert=True,
+        )
+        return
+    await safe_answer(cb)
+    await render(
+        cb,
+        "🗑 Удалить ваши данные?\n\n"
+        "Будут удалены ФИО и телефон из профиля и ваши чеки. В прошлых заказах имя, телефон, @username и "
+        "комментарии будут стёрты, а сами заказы (состав и суммы) останутся в учёте без привязки к вам.\n\n"
+        "Сообщения, которые уже пришли поставщику в Telegram, бот удалить не может. "
+        "Отменить удаление нельзя.",
+        ui.confirm_delete_kb("pf:delyes", "pf:back"),
+    )
+
+
+@router.callback_query(F.data == "pf:back")
+async def profile_back(cb: CallbackQuery, state: FSMContext) -> None:
+    await safe_answer(cb)
+    await state.clear()
+    await render(cb, _profile_text(cb.from_user.id), ui.profile_kb())
+
+
+@router.callback_query(F.data == "pf:delyes")
+async def profile_delete_do(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    paths = db.erase_user(cb.from_user.id)
+    if paths is None:
+        await safe_answer(cb, "Есть активные заказы: сначала дождитесь их выполнения или отмените.", show_alert=True)
+        return
+    for path in paths:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    await safe_answer(cb)
+    await render(cb, "✅ Ваши данные удалены.")
+    await msg(cb).answer(
+        "Если захотите заказать снова, нажмите «🛒 Заказ»: бот попросит ФИО и телефон заново.",
+        reply_markup=ui.main_menu(cb.from_user.id),
+    )
+
+
 @router.callback_query(F.data.in_({"pf:name", "pf:phone"}))
 async def profile_edit(cb: CallbackQuery, state: FSMContext) -> None:
     await safe_answer(cb)

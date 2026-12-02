@@ -3,11 +3,14 @@ import asyncio
 import os
 
 from aiogram import Bot, F, Router
+from aiogram.filters import Command
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, Message
 
+import config
 import db
+import digest
 import notify
 import ui
 import utils
@@ -120,6 +123,17 @@ async def send_receipts(bot: Bot, chat_id: int, oid: int) -> bool:
                 if r["file_path"] and os.path.exists(r["file_path"]):
                     await bot.send_document(chat_id, FSInputFile(r["file_path"]), caption=caption)
     return bool(rows)
+
+
+@router.message(Command("digest"))
+async def digest_now(message: Message) -> None:
+    """Сводка по запросу, не дожидаясь утра."""
+    texts = digest.build()
+    if not texts:
+        await message.answer(f"На сегодня и {config.DIGEST_DAYS} дн. вперёд активных заказов нет.")
+        return
+    for t in texts:
+        await message.answer(t)
 
 
 @router.callback_query(F.data.startswith("rc:"))

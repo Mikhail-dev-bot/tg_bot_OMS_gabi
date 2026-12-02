@@ -47,6 +47,10 @@ def fmt_pickup(pickup: str) -> str:
     return d.strftime("%d.%m.%Y %H:%M")
 
 
+def pickup_dt(pickup: str) -> datetime:
+    return datetime.strptime(pickup, "%Y-%m-%d %H:%M")
+
+
 def fmt_created(created: str) -> str:
     return datetime.strptime(created, "%Y-%m-%d %H:%M:%S").strftime("%d.%m.%Y %H:%M")
 

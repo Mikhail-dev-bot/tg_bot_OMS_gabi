@@ -53,6 +53,10 @@ TIME_TO = int(os.getenv("TIME_TO", "21"))
 RECEIPT_TTL_DAYS = int(os.getenv("RECEIPT_TTL_DAYS", "30"))
 RECEIPTS_DIR = os.getenv("RECEIPTS_DIR", str(Path(DB_PATH).parent / "receipts"))
 
+# Утренняя сводка поставщику: во сколько (по TZ_NAME) и на сколько дней вперёд, кроме сегодняшнего
+DIGEST_HOUR = int(os.getenv("DIGEST_HOUR", "8"))
+DIGEST_DAYS = int(os.getenv("DIGEST_DAYS", "3"))
+
 # Защита от злоупотреблений
 MAX_ACTIVE_ORDERS = int(os.getenv("MAX_ACTIVE_ORDERS", "5"))        # активных заказов на клиента (сотрудники без лимита)
 MAX_RECEIPTS_PER_ORDER = int(os.getenv("MAX_RECEIPTS_PER_ORDER", "5"))

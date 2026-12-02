@@ -15,6 +15,7 @@ from aiohttp import web
 
 import config
 import db
+import digest
 import notify
 from handlers import admin, client, products, promos, supplier
 from throttle import Throttle
@@ -83,6 +84,21 @@ async def _alert_admins(bot: Bot, exc: BaseException) -> None:
                                     f"{type(exc).__name__}: {str(exc)[:150]}. Подробности в логах Amvera.")
 
 
+async def digest_loop(bot: Bot) -> None:
+    """Раз в сутки после DIGEST_HOUR шлёт поставщикам сводку. Отметка в базе защищает от дублей при перезапуске."""
+    while True:
+        try:
+            now = db.now_local()
+            today = now.date().isoformat()
+            if now.hour >= config.DIGEST_HOUR and db.get_setting("digest_last") != today:
+                for text in await asyncio.to_thread(digest.build):
+                    await notify.to_suppliers(bot, text)
+                db.set_setting("digest_last", today)
+        except Exception:  # noqa: BLE001
+            log.exception("Ошибка утренней сводки")
+        await asyncio.sleep(300)
+
+
 async def backup_loop() -> None:
     """Раз в час проверяет, не пора ли обновить резервную копию базы."""
     while True:
@@ -128,12 +144,14 @@ async def main() -> None:
     runner = await start_health_server()
     cleanup = asyncio.create_task(receipts_cleanup_loop())
     backups = asyncio.create_task(backup_loop())
+    digests = asyncio.create_task(digest_loop(bot))
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         await dp.start_polling(bot)
     finally:
         cleanup.cancel()
         backups.cancel()
+        digests.cancel()
         if runner:
             await runner.cleanup()
         await bot.session.close()
