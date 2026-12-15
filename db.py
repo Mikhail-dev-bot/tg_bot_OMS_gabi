@@ -40,7 +40,9 @@ CREATE TABLE IF NOT EXISTS products (
     btn    TEXT NOT NULL,              -- короткое название для кнопки
     price  INTEGER NOT NULL,
     active INTEGER NOT NULL DEFAULT 1, -- 0: скрыт от клиентов
-    sort   INTEGER NOT NULL DEFAULT 0
+    sort   INTEGER NOT NULL DEFAULT 0,
+    promo_group TEXT,                  -- группа для акций-комплектов (например «Новый год»)
+    descr  TEXT                        -- короткое описание вкуса для клиента
 );
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -52,7 +54,11 @@ CREATE TABLE IF NOT EXISTS promos (
     text       TEXT NOT NULL,
     ends_on    TEXT,                   -- 'YYYY-MM-DD' или NULL (без срока)
     active     INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'text', -- 'text' (только текст), 'pack' (N любых из группы), 'set' (по одному каждого)
+    grp        TEXT,                   -- группа товаров, на которую действует комплект
+    qty        INTEGER,                -- для 'pack': сколько штук в комплекте
+    price      INTEGER                 -- цена комплекта
 );
 CREATE TABLE IF NOT EXISTS receipts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,6 +149,21 @@ def init() -> None:
         for r in c.execute("SELECT id FROM orders WHERE uid IS NULL OR uid = ''").fetchall():
             c.execute("UPDATE orders SET uid = ? WHERE id = ?", (_new_uid(c), r["id"]))
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_uid ON orders(uid)")
+        # миграция: группы и описания товаров, акции-комплекты (базы прошлых версий)
+        pcols = {r["name"] for r in c.execute("PRAGMA table_info(products)")}
+        for col in ("promo_group", "descr"):
+            if col not in pcols:
+                c.execute(f"ALTER TABLE products ADD COLUMN {col} TEXT")
+        acols = {r["name"] for r in c.execute("PRAGMA table_info(promos)")}
+        if "kind" not in acols:
+            c.execute("ALTER TABLE promos ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'")
+        if "grp" not in acols:
+            c.execute("ALTER TABLE promos ADD COLUMN grp TEXT")
+        if "qty" not in acols:
+            c.execute("ALTER TABLE promos ADD COLUMN qty INTEGER")
+        if "price" not in acols:
+            c.execute("ALTER TABLE promos ADD COLUMN price INTEGER")
+        _seed_collections(c)
         _invalidate_products()
         # перенос картинки из прошлой версии (там была одна заменяемая картинка прайса)
         old = c.execute("SELECT value FROM settings WHERE key = 'price_photo'").fetchone()
@@ -153,6 +174,67 @@ def init() -> None:
                 "INSERT INTO settings (key, value) VALUES ('price_default_hidden', '1') "
                 "ON CONFLICT(key) DO UPDATE SET value = '1'"
             )
+
+
+# Коллекции декабря 2026 (новогодняя и пирожные). Добавляются один раз при первом запуске новой версии,
+# дальше всё правится в боте. Если товар с таким названием уже есть, ему только проставляются группа и описание.
+_SEED_FLAG = "seed_collections_2026_12"
+_SEED_PRODUCTS = [
+    # (название, текст кнопки, цена, группа, описание)
+    ("Шишка", "🤎 Шишка", 400, "Новый год", None),
+    ("Ёлочка", "💚 Ёлочка", 400, "Новый год", None),
+    ("Мандаринка", "🧡 Мандаринка", 400, "Новый год", None),
+    ("Ёлочная игрушка", "❤️ Ёлочная игрушка", 400, "Новый год", None),
+    ("Брызги шампанского", "Брызги шампанского", 350, "Пирожные",
+     "Нежный бисквит, воздушный крем и яркая малина"),
+    ("Вишня - шоколад", "🍒 Вишня - шоколад", 350, "Пирожные",
+     "Насыщенный шоколадный вкус с приятной вишнёвой кислинкой"),
+    ("Тирамису", "☕️ Тирамису", 350, "Пирожные",
+     "Любимая классика с ароматом кофе и нежным сливочным кремом"),
+    ("100% смородина", "🫐 100% смородина", 350, "Пирожные",
+     "Воздушное суфле, влажный бисквит и насыщенный ягодный вкус"),
+    ("Птичье молоко", "🤍 Птичье молоко", 350, "Пирожные",
+     "Невероятно нежное суфле под тонким слоем шоколада"),
+]
+_SEED_PROMOS = [
+    # (заголовок, текст, тип, группа, штук, цена)
+    ("Новогодний бокс",
+     "Любые 4 десерта из новогодней коллекции за 1 500 ₽ вместо 1 600 ₽. Скидка считается в корзине автоматически.",
+     "pack", "Новый год", 4, 1500),
+    ("Набор из 4 пирожных",
+     "Любые 4 пирожных на ваш выбор (можно одного вкуса) за 1 300 ₽ вместо 1 400 ₽. Скидка считается автоматически.",
+     "pack", "Пирожные", 4, 1300),
+    ("Дегустационный набор",
+     "Все 5 вкусов, по одному пирожному каждого, за 1 600 ₽ вместо 1 750 ₽. Скидка считается автоматически.",
+     "set", "Пирожные", None, 1600),
+]
+
+
+def _seed_collections(c) -> None:
+    if c.execute("SELECT value FROM settings WHERE key = ?", (_SEED_FLAG,)).fetchone():
+        return
+    for name, btn, price, group, descr in _SEED_PRODUCTS:
+        row = c.execute("SELECT id, promo_group, descr FROM products WHERE name = ?", (name,)).fetchone()
+        if row:
+            if not row["promo_group"]:
+                c.execute("UPDATE products SET promo_group = ? WHERE id = ?", (group, row["id"]))
+            if descr and not row["descr"]:
+                c.execute("UPDATE products SET descr = ? WHERE id = ?", (descr, row["id"]))
+            continue
+        nxt = c.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM products").fetchone()[0]
+        c.execute(
+            "INSERT INTO products (name, btn, price, sort, promo_group, descr) VALUES (?, ?, ?, ?, ?, ?)",
+            (name, btn, price, nxt, group, descr),
+        )
+    for title, text, kind, group, qty, price in _SEED_PROMOS:
+        if c.execute("SELECT 1 FROM promos WHERE title = ?", (title,)).fetchone():
+            continue
+        c.execute(
+            "INSERT INTO promos (title, text, ends_on, created_at, kind, grp, qty, price) "
+            "VALUES (?, ?, NULL, ?, ?, ?, ?, ?)",
+            (title, text, now_local().strftime("%Y-%m-%d %H:%M:%S"), kind, group, qty, price),
+        )
+    c.execute("INSERT INTO settings (key, value) VALUES (?, '1')", (_SEED_FLAG,))
 
 
 UID_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # без похожих символов: 0/O, 1/I/L
@@ -429,6 +511,23 @@ def set_product_active(product_id: int, active: bool) -> None:
         _invalidate_products()
 
 
+def set_product_group(product_id: int, group: str | None) -> None:
+    with _conn() as c:
+        c.execute("UPDATE products SET promo_group = ? WHERE id = ?", (group or None, product_id))
+        _invalidate_products()
+
+
+def set_product_descr(product_id: int, descr: str | None) -> None:
+    with _conn() as c:
+        c.execute("UPDATE products SET descr = ? WHERE id = ?", (descr or None, product_id))
+        _invalidate_products()
+
+
+def list_groups() -> list[str]:
+    """Названия групп товаров (для акций-комплектов), по алфавиту."""
+    return sorted({p["promo_group"] for p in list_products(active_only=False) if p["promo_group"]})
+
+
 def delete_product(product_id: int) -> None:
     with _conn() as c:
         c.execute("DELETE FROM products WHERE id = ?", (product_id,))
@@ -471,11 +570,14 @@ def delete_price_image(image_id: int) -> None:
 
 # ---------- акции ----------
 
-def add_promo(title: str, text: str, ends_on: str | None) -> int:
+def add_promo(title: str, text: str, ends_on: str | None, kind: str = "text", grp: str | None = None,
+              qty: int | None = None, price: int | None = None) -> int:
+    """kind: 'text' (только объявление), 'pack' (qty любых штук группы grp за price),
+    'set' (по одному каждого товара группы grp за price)."""
     with _conn() as c:
         cur = c.execute(
-            "INSERT INTO promos (title, text, ends_on, created_at) VALUES (?, ?, ?, ?)",
-            (title, text, ends_on, now_local().strftime("%Y-%m-%d %H:%M:%S")),
+            "INSERT INTO promos (title, text, ends_on, created_at, kind, grp, qty, price) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (title, text, ends_on, now_local().strftime("%Y-%m-%d %H:%M:%S"), kind, grp, qty, price),
         )
         return cur.lastrowid
 
@@ -499,6 +601,11 @@ def active_promos():
             "SELECT * FROM promos WHERE active = 1 AND (ends_on IS NULL OR ends_on >= ?) ORDER BY id DESC",
             (today,),
         ).fetchall()
+
+
+def active_bundles():
+    """Действующие акции-комплекты (их считает pricing.calc)."""
+    return [p for p in active_promos() if p["kind"] in ("pack", "set")]
 
 
 def set_promo_active(promo_id: int, active: bool) -> None:

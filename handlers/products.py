@@ -24,6 +24,8 @@ class ProductFSM(StatesGroup):
     add_price = State()
     edit_price = State()
     edit_name = State()
+    group = State()
+    descr = State()
     photo = State()
     bulk = State()
 
@@ -38,7 +40,18 @@ def _list_text() -> str:
 
 def _card_text(p) -> str:
     status = "показывается клиентам" if p["active"] else "🙈 скрыт от клиентов"
-    return f"{p['name']}\nЦена: {utils.money(p['price'])}\nСтатус: {status}"
+    out = f"{p['name']}\nЦена: {utils.money(p['price'])}\nСтатус: {status}"
+    out += f"\nГруппа для акций: {p['promo_group'] or 'нет'}"
+    if p["descr"]:
+        out += f"\nОписание: {p['descr']}"
+    return out
+
+
+def _valid_group(text: str) -> str:
+    name = " ".join((text or "").split())
+    if not (1 <= len(name) <= 20) or ":" in name:
+        raise utils.InputError("Название группы: до 20 символов, без двоеточия.")
+    return name
 
 
 async def show_list(target: Message | CallbackQuery) -> None:
@@ -124,6 +137,39 @@ async def products_cb(cb: CallbackQuery, state: FSMContext) -> None:
         p = db.get_product(pid)
         if p:
             db.set_product_active(pid, not p["active"])
+        await show_card(cb, pid)
+    elif action in ("grp", "descr"):
+        pid = int(parts[2])
+        p = db.get_product(pid)
+        if not p:
+            await show_list(cb)
+            return
+        await state.clear()
+        await state.update_data(pid=pid)
+        if action == "grp":
+            await state.set_state(ProductFSM.group)
+            await render(
+                cb,
+                f"{p['name']}\nГруппа: {p['promo_group'] or 'нет'}\n\n"
+                "Группа нужна для автоскидок-комплектов (например, «любые 4 из группы за 1 500 ₽»). "
+                "Выберите группу кнопкой или напишите название новой (до 20 символов):",
+                ui.group_pick_kb(pid, db.list_groups()),
+            )
+        else:
+            await state.set_state(ProductFSM.descr)
+            await render(
+                cb,
+                f"{p['name']}\nСейчас: {p['descr'] or 'нет'}\n\n"
+                "Напишите короткое описание вкуса (до 200 символов). Клиент увидит его в прайсе и при выборе товара. "
+                "Чтобы убрать описание, отправьте «-».",
+                ui.cancel_kb(f"pr:{pid}"),
+            )
+    elif action == "grpset":
+        pid = int(parts[2])
+        group = ":".join(parts[3:]).strip()
+        if db.get_product(pid):
+            db.set_product_group(pid, group or None)
+        await state.clear()
         await show_card(cb, pid)
     elif action == "del":
         pid = int(parts[2])
@@ -285,6 +331,35 @@ async def edit_name(message: Message, state: FSMContext) -> None:
     db.set_product_name(pid, name)
     await state.clear()
     await message.answer("✅ Название обновлено.")
+    await show_card(message, pid)
+
+
+@router.message(ProductFSM.group, ui.TEXT_INPUT)
+async def set_group(message: Message, state: FSMContext) -> None:
+    try:
+        group = _valid_group(message.text)
+    except utils.InputError as e:
+        await message.answer("⚠️ " + str(e))
+        return
+    pid = (await state.get_data())["pid"]
+    db.set_product_group(pid, group)
+    await state.clear()
+    await message.answer(f"✅ Группа: {group}")
+    await show_card(message, pid)
+
+
+@router.message(ProductFSM.descr, ui.TEXT_INPUT)
+async def set_descr(message: Message, state: FSMContext) -> None:
+    text = " ".join((message.text or "").split())
+    if text == "-":
+        text = ""
+    if len(text) > 200:
+        await message.answer("⚠️ Описание: до 200 символов.")
+        return
+    pid = (await state.get_data())["pid"]
+    db.set_product_descr(pid, text or None)
+    await state.clear()
+    await message.answer("✅ Описание обновлено." if text else "✅ Описание убрано.")
     await show_card(message, pid)
 
 

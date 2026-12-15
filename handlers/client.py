@@ -13,6 +13,7 @@ from aiogram.types import CallbackQuery, Message
 import config
 import db
 import notify
+import pricing
 import ui
 import utils
 from tgutil import msg, render, safe_answer, send_price_images
@@ -453,11 +454,11 @@ async def comment_skip(cb: CallbackQuery, state: FSMContext) -> None:
 
 def _summary(data: dict) -> str:
     items = _cart_items(data["cart"])
-    total = sum(q * p for _, q, p in items)
+    total = pricing.calc(items).total
     d = date.fromisoformat(data["date"])
     return (
         "📝 Проверьте заказ\n\n"
-        f"{utils.items_lines(items)}\n"
+        f"{utils.items_lines(items, total)}\n"
         f"Итого: {utils.money(total)}\n\n"
         f"📅 Получение: {d:%d.%m.%Y} в {data['time']}\n"
         f"👤 {data['name']}\n"
@@ -542,7 +543,7 @@ async def order_done(cb: CallbackQuery, state: FSMContext) -> None:
         )
         return
 
-    total = sum(q * p for _, q, p in items)
+    total = pricing.calc(items).total
     user = cb.from_user
     order_id = db.create_order(
         user.id, user.username, items, total, f"{d.isoformat()} {data['time']}", data["name"], data["phone"],

@@ -59,8 +59,24 @@ def order_items(row) -> list:
     return json.loads(row["items_json"])
 
 
-def items_lines(items) -> str:
-    return "\n".join(f"• {n} × {q} = {money(q * p)}" for n, q, p in items)
+def items_lines(items, total: int | None = None) -> str:
+    """Строки позиций. Если передан итог и он меньше суммы позиций, добавляется строка со скидкой."""
+    out = "\n".join(f"• {n} × {q} = {money(q * p)}" for n, q, p in items)
+    plain = sum(q * p for _n, q, p in items)
+    if total is not None and plain > total:
+        out += f"\n🎁 Скидка по акции: −{money(plain - total)}"
+    return out
+
+
+_EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u2300-\u23FF\uFE0F\u200D\u20E3\U000E0020-\U000E007F]+"
+)
+
+
+def strip_emoji(text: str) -> str:
+    """Убирает эмодзи: в шрифте таблицы заказов их нет, вместо них были бы квадраты."""
+    lines = (" ".join(_EMOJI_RE.sub(" ", line).split()) for line in (text or "").split("\n"))
+    return "\n".join(lines)
 
 
 def order_text(row, for_supplier: bool = False) -> str:
@@ -68,7 +84,7 @@ def order_text(row, for_supplier: bool = False) -> str:
     lines = [
         f"📦 Заказ №{row['id']} · {STATUS_LABELS[row['status']]}",
         f"🔖 UID: {row['uid']}",
-        items_lines(items),
+        items_lines(items, row["total"]),
         f"Итого: {money(row['total'])}",
         f"📅 Получение: {fmt_pickup(row['pickup'])}",
         f"👤 {row['full_name']}",
@@ -261,7 +277,12 @@ def promo_text(p) -> str:
 
 
 def price_list_text() -> str:
-    lines = [f"• {p['name']}: {money(p['price'])}" for p in db.list_products(True)]
+    lines = []
+    for p in db.list_products(True):
+        line = f"• {p['name']}: {money(p['price'])}"
+        if p["descr"]:
+            line += f"\n   {p['descr']}"
+        lines.append(line)
     return "Цены за штуку:\n" + "\n".join(lines) if lines else "Прайс пока пуст."
 
 

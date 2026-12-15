@@ -15,6 +15,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
 import db
+import pricing
 import ui
 import utils
 from filters import IsAdmin
@@ -266,7 +267,7 @@ async def order_cb(cb: CallbackQuery, state: FSMContext) -> None:
 
 
 def _save_items(oid: int, items: list) -> None:
-    total = sum(q * p for _n, q, p in items)
+    total = pricing.calc(items).total
     db.update_order(oid, items_json=json.dumps(items, ensure_ascii=False), total=total)
 
 
@@ -275,7 +276,7 @@ async def _show_items(cb: CallbackQuery, oid: int) -> None:
     items = utils.order_items(row)
     await render(
         cb,
-        f"🧾 Состав заказа №{oid}\n\n{utils.items_lines(items)}\nИтого: {utils.money(row['total'])}\n\n"
+        f"🧾 Состав заказа №{oid}\n\n{utils.items_lines(items, row['total'])}\nИтого: {utils.money(row['total'])}\n\n"
         "Сумма пересчитывается автоматически. Клиенту уведомление не отправляется.",
         ui.admin_items_kb(oid, items),
     )
