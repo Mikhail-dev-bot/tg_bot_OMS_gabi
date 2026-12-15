@@ -9,6 +9,7 @@ from aiogram.types import (
 
 import config
 import db
+import pricing
 import utils
 
 BTN_ORDER = "🛒 Заказ"
@@ -66,16 +67,18 @@ def phone_reply(saved_phone: str | None) -> ReplyKeyboardMarkup:
 
 def cart_text(cart: dict) -> str:
     head = "Выберите товар из меню 👇"
-    lines, total = [], 0
+    lines, items = [], []
     for key, qty in cart.items():
         p = db.get_product(int(key))
         if not p:
             continue
         lines.append(f"• {p['name']} × {qty} = {utils.money(qty * p['price'])}")
-        total += qty * p["price"]
+        items.append([p["name"], qty, p["price"]])
     if not lines:
         return head + "\n\n🛒 Корзина пуста"
-    return f"{head}\n\n🛒 Корзина:\n" + "\n".join(lines) + f"\n\nИтого: {utils.money(total)}"
+    res = pricing.calc(items)
+    lines += pricing.lines(res)
+    return f"{head}\n\n🛒 Корзина:\n" + "\n".join(lines) + f"\n\nИтого: {utils.money(res.total)}"
 
 
 def cart_kb(cart: dict, editing: bool = False) -> InlineKeyboardMarkup:
@@ -98,8 +101,9 @@ def cart_kb(cart: dict, editing: bool = False) -> InlineKeyboardMarkup:
 
 
 def qty_text(p, qty: int) -> str:
+    descr = f"{p['descr']}\n" if p["descr"] else ""
     return (
-        f"{p['name']}\nЦена: {utils.money(p['price'])} за штуку\n\n"
+        f"{p['name']}\n{descr}Цена: {utils.money(p['price'])} за штуку\n\n"
         f"Количество: {qty}\nСумма: {utils.money(qty * p['price'])}"
     )
 
@@ -243,11 +247,19 @@ def product_card_kb(p) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [_b("💰 Изменить цену", f"pr:price:{pid}"), _b("✏️ Название", f"pr:name:{pid}")],
+            [_b("🏷 Группа для акций", f"pr:grp:{pid}"), _b("📝 Описание", f"pr:descr:{pid}")],
             [_b("🙈 Скрыть от клиентов" if p["active"] else "👁 Показать клиентам", f"pr:tog:{pid}")],
             [_b("🗑 Удалить", f"pr:del:{pid}")],
             [_b("⬅️ К списку", "pr:list")],
         ]
     )
+
+
+def group_pick_kb(pid: int, groups: list[str]) -> InlineKeyboardMarkup:
+    rows = [[_b(g, f"pr:grpset:{pid}:{g}")] for g in groups]
+    rows.append([_b("🚫 Без группы", f"pr:grpset:{pid}:")])
+    rows.append([_b("⬅️ Отмена", f"pr:{pid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def confirm_delete_kb(yes: str, back: str) -> InlineKeyboardMarkup:
@@ -294,8 +306,25 @@ def promos_kb(promos) -> InlineKeyboardMarkup:
     for p in promos:
         mark = "🟢" if p["active"] else "⚪️"
         rows.append([_b(f"{mark} {p['title']}", f"ap:{p['id']}")])
-    rows.append([_b("➕ Новая акция", "ap:add")])
+    rows.append([_b("🧮 Новая автоскидка (комплект)", "ap:addb")])
+    rows.append([_b("➕ Новая акция (только текст)", "ap:add")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def bundle_group_kb(groups: list[str]) -> InlineKeyboardMarkup:
+    rows = [[_b(g, f"ap:bg:{g}")] for g in groups]
+    rows.append([_b("⬅️ Отмена", "ap:list")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def bundle_kind_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [_b("🔢 Любые N штук из группы", "ap:bk:pack")],
+            [_b("🍰 По одному каждого из группы", "ap:bk:set")],
+            [_b("⬅️ Отмена", "ap:list")],
+        ]
+    )
 
 
 def promo_card_kb(p) -> InlineKeyboardMarkup:

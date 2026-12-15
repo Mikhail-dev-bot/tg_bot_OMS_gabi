@@ -81,7 +81,7 @@ def _render_chunk(rows, title: str, page_info: str) -> bytes:
             utils.fmt_pickup(r["pickup"]).replace(" ", "\n"),
             r["full_name"],
             r["phone"],
-            "\n".join(f"{n} × {q}" for n, q, _ in items) + (f"\nКомм.: {r['comment']}" if r["comment"] else ""),
+            utils.strip_emoji("\n".join(f"{n} × {q}" for n, q, _ in items) + (f"\nКомм.: {r['comment']}" if r["comment"] else "")),
             utils.money(r["total"]),
             utils.STATUS_PLAIN[r["status"]],
         ]
