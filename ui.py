@@ -65,8 +65,7 @@ def phone_reply(saved_phone: str | None) -> ReplyKeyboardMarkup:
 
 # ---------- корзина ----------
 
-def cart_text(cart: dict) -> str:
-    head = "Выберите товар из меню 👇"
+def cart_text(cart: dict, head: str = "Выберите товар из меню 👇") -> str:
     lines, items = [], []
     for key, qty in cart.items():
         p = db.get_product(int(key))
@@ -81,15 +80,33 @@ def cart_text(cart: dict) -> str:
     return f"{head}\n\n🛒 Корзина:\n" + "\n".join(lines) + f"\n\nИтого: {utils.money(res.total)}"
 
 
-def cart_kb(cart: dict, editing: bool = False) -> InlineKeyboardMarkup:
+def current_section(section) -> tuple[list[tuple[int, str]], int | None]:
+    """Разделы витрины и выбранный раздел. Если разделов меньше двух, выбор раздела не нужен."""
+    sections = db.client_sections()
+    if len(sections) < 2:
+        return sections, None
+    return sections, (section if section in {sid for sid, _n in sections} else None)
+
+
+def cart_kb(cart: dict, editing: bool = False, section=None) -> InlineKeyboardMarkup:
     rows, pair = [], []
-    for p in db.list_products(True):
+    sections, section = current_section(section)
+    if len(sections) >= 2 and section is None:
+        rows = [[_b(name, f"sec:{sid}")] for sid, name in sections]
+        products = []
+    elif len(sections) >= 2:
+        products = db.products_in_section(section)
+    else:
+        products = db.list_products(True)
+    for p in products:
         pair.append(_b(f"{p['btn']} · {p['price']} ₽", f"item:{p['id']}"))
         if len(pair) == 2:
             rows.append(pair)
             pair = []
     if pair:
         rows.append(pair)
+    if len(sections) >= 2 and section is not None:
+        rows.append([_b("⬅️ К разделам", "sec:all")])
     for key, qty in cart.items():
         p = db.get_product(int(key))
         if p:
@@ -233,10 +250,29 @@ def my_orders_kb(rows) -> InlineKeyboardMarkup | None:
 # ---------- товары (для поставщика) ----------
 
 def products_kb(products) -> InlineKeyboardMarkup:
-    rows = [
-        [_b(("" if p["active"] else "🙈 ") + f"{p['btn']} · {p['price']} ₽", f"pr:{p['id']}")] for p in products
-    ]
+    def prow(p):
+        return [_b(("" if p["active"] else "🙈 ") + f"{p['btn']} · {p['price']} ₽", f"pr:{p['id']}")]
+
+    cats = db.list_categories()
+    valid = {c["id"] for c in cats}
+    rows = []
+    if cats and any(p["category_id"] in valid for p in products):
+        for c in cats:
+            items = [p for p in products if p["category_id"] == c["id"]]
+            if items:
+                rows.append([_b(f"▫️ {c['name']}", "pr:noop")])
+                rows += [prow(p) for p in items]
+        rest = [p for p in products if p["category_id"] not in valid]
+        if rest:
+            rows.append([_b("▫️ Без раздела", "pr:noop")])
+            rows += [prow(p) for p in rest]
+    else:
+        rows = [prow(p) for p in products]
     rows.append([_b("➕ Добавить товар", "pr:add")])
+    if cats and any(p["category_id"] not in valid for p in products):
+        n = sum(1 for p in products if p["category_id"] not in valid)
+        rows.append([_b(f"🧺 Разложить по разделам ({n})", "pr:sortall")])
+    rows.append([_b("📂 Разделы", "pr:secs")])
     rows.append([_b("📝 Обновить цены списком", "pr:bulk")])
     rows.append([_b("🖼 Картинки прайса", "pr:photo")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -247,10 +283,42 @@ def product_card_kb(p) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [_b("💰 Изменить цену", f"pr:price:{pid}"), _b("✏️ Название", f"pr:name:{pid}")],
-            [_b("🏷 Группа для акций", f"pr:grp:{pid}"), _b("📝 Описание", f"pr:descr:{pid}")],
+            [_b("📂 Раздел", f"pr:cat:{pid}"), _b("📝 Описание", f"pr:descr:{pid}")],
+            [_b("🏷 Группа для акций", f"pr:grp:{pid}")],
             [_b("🙈 Скрыть от клиентов" if p["active"] else "👁 Показать клиентам", f"pr:tog:{pid}")],
             [_b("🗑 Удалить", f"pr:del:{pid}")],
             [_b("⬅️ К списку", "pr:list")],
+        ]
+    )
+
+
+def category_pick_kb(pid: int, cats, prefix: str = "pr:setcat") -> InlineKeyboardMarkup:
+    rows = [[_b(c["name"], f"{prefix}:{pid}:{c['id']}")] for c in cats]
+    rows.append([_b("🚫 Без раздела", f"{prefix}:{pid}:0")])
+    rows.append([_b("⬅️ Отмена", f"pr:{pid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def sort_kb(pid: int, cats) -> InlineKeyboardMarkup:
+    rows = [[_b(c["name"], f"pr:sortset:{pid}:{c['id']}")] for c in cats]
+    rows.append([_b("⏭ Пропустить", f"pr:sortskip:{pid}")])
+    rows.append([_b("✅ Закончить", "pr:list")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def categories_kb(cats) -> InlineKeyboardMarkup:
+    rows = [[_b(f"{i}. {c['name']}", f"pr:sec:{c['id']}")] for i, c in enumerate(cats, 1)]
+    rows.append([_b("➕ Новый раздел", "pr:secadd")])
+    rows.append([_b("⬅️ К товарам", "pr:list")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def category_card_kb(cid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [_b("⬆️ Выше", f"pr:secup:{cid}"), _b("⬇️ Ниже", f"pr:secdn:{cid}")],
+            [_b("✏️ Переименовать", f"pr:secren:{cid}"), _b("🗑 Удалить", f"pr:secdel:{cid}")],
+            [_b("⬅️ К разделам", "pr:secs")],
         ]
     )
 

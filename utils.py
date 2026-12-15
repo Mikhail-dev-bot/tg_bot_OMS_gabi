@@ -277,13 +277,19 @@ def promo_text(p) -> str:
 
 
 def price_list_text() -> str:
-    lines = []
-    for p in db.list_products(True):
-        line = f"• {p['name']}: {money(p['price'])}"
+    def line(p) -> str:
+        out = f"• {p['name']}: {money(p['price'])}"
         if p["descr"]:
-            line += f"\n   {p['descr']}"
-        lines.append(line)
-    return "Цены за штуку:\n" + "\n".join(lines) if lines else "Прайс пока пуст."
+            out += f"\n   {p['descr']}"
+        return out
+
+    if not db.list_products(True):
+        return "Прайс пока пуст."
+    sections = db.client_sections()
+    if len(sections) < 2:
+        return "Цены за штуку:\n" + "\n".join(line(p) for p in db.list_products(True))
+    blocks = [f"▫️ {name}\n" + "\n".join(line(p) for p in db.products_in_section(sid)) for sid, name in sections]
+    return "Цены за штуку:\n\n" + "\n\n".join(blocks)
 
 
 def parse_comment(text: str) -> str:

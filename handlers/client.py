@@ -134,17 +134,32 @@ async def show_cart(target: Message | CallbackQuery, state: FSMContext) -> None:
     if removed:
         await state.update_data(cart=cart)
     await state.set_state(OrderFSM.browsing)
-    text = ui.cart_text(cart)
+    sections, section = ui.current_section(data.get("section"))
+    if len(sections) < 2:
+        head = "Выберите товар из меню 👇"
+    elif section is None:
+        head = "Выберите раздел 👇"
+    else:
+        head = f"{dict(sections)[section]}: выберите товар 👇"
+    text = ui.cart_text(cart, head)
     if removed:
         text = "⚠️ Некоторые товары больше недоступны и убраны из корзины.\n\n" + text
-    await render(target, text, ui.cart_kb(cart, data.get("editing", False)))
+    await render(target, text, ui.cart_kb(cart, data.get("editing", False), section))
 
 
 @router.message(F.text == ui.BTN_ORDER)
 async def start_order(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await state.update_data(cart={}, editing=False)
+    await state.update_data(cart={}, editing=False, section=None)
     await show_cart(message, state)
+
+
+@router.callback_query(F.data.startswith("sec:"))
+async def pick_section(cb: CallbackQuery, state: FSMContext) -> None:
+    arg = cb.data.split(":")[1]
+    await state.update_data(section=int(arg) if arg.isdigit() else None)
+    await safe_answer(cb)
+    await show_cart(cb, state)
 
 
 @router.callback_query(F.data.startswith("item:"))

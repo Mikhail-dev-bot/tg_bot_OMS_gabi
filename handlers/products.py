@@ -26,6 +26,8 @@ class ProductFSM(StatesGroup):
     edit_name = State()
     group = State()
     descr = State()
+    sec_add = State()
+    sec_ren = State()
     photo = State()
     bulk = State()
 
@@ -41,10 +43,50 @@ def _list_text() -> str:
 def _card_text(p) -> str:
     status = "показывается клиентам" if p["active"] else "🙈 скрыт от клиентов"
     out = f"{p['name']}\nЦена: {utils.money(p['price'])}\nСтатус: {status}"
+    cat = db.get_category(p["category_id"]) if p["category_id"] else None
+    out += f"\nРаздел: {cat['name'] if cat else 'нет'}"
     out += f"\nГруппа для акций: {p['promo_group'] or 'нет'}"
     if p["descr"]:
         out += f"\nОписание: {p['descr']}"
     return out
+
+
+def _valid_section_name(text: str, skip_id: int | None = None) -> str:
+    name = " ".join((text or "").split())
+    if not (1 <= len(name) <= 30):
+        raise utils.InputError("Название раздела: от 1 до 30 символов.")
+    if any(c["name"].casefold() == name.casefold() and c["id"] != skip_id for c in db.list_categories()):
+        raise utils.InputError("Раздел с таким названием уже есть.")
+    return name
+
+
+async def show_sections(target: Message | CallbackQuery, note: str = "") -> None:
+    cats = db.list_categories()
+    text = (note + "\n\n" if note else "") + (
+        "📂 Разделы витрины\nКлиент сначала выбирает раздел, потом товар. Пустые разделы клиенту не видны. "
+        "Порядок можно менять в карточке раздела."
+    )
+    if not cats:
+        text += "\n\nРазделов пока нет."
+    await render(target, text, ui.categories_kb(cats))
+
+
+async def show_sort_next(target: Message | CallbackQuery, state: FSMContext) -> None:
+    """Мастер раскладки: по одному товару без раздела, кнопками выбираем раздел."""
+    skip = set((await state.get_data()).get("sort_skip") or [])
+    todo = [p for p in db.uncategorized_products(False) if p["id"] not in skip]
+    if not todo or not db.list_categories():
+        await state.update_data(sort_skip=[])
+        await render(target, "✅ Раскладка закончена.\n\n" + _list_text(),
+                     ui.products_kb(db.list_products(active_only=False)))
+        return
+    p = todo[0]
+    await render(
+        target,
+        f"🧺 Раскладка по разделам (осталось {len(todo)})\n\n{p['name']} · {utils.money(p['price'])}\n\n"
+        "В какой раздел отнести?",
+        ui.sort_kb(p["id"], db.list_categories()),
+    )
 
 
 def _valid_group(text: str) -> str:
@@ -138,6 +180,74 @@ async def products_cb(cb: CallbackQuery, state: FSMContext) -> None:
         if p:
             db.set_product_active(pid, not p["active"])
         await show_card(cb, pid)
+    elif action == "noop":
+        return
+    elif action == "cat":
+        pid = int(parts[2])
+        p = db.get_product(pid)
+        if not p:
+            await show_list(cb)
+            return
+        await state.clear()
+        if not db.list_categories():
+            await render(cb, "Разделов пока нет. Создайте их в «📂 Разделы».", ui.cancel_kb(f"pr:{pid}"))
+            return
+        await render(cb, f"{p['name']}\n\nВ какой раздел отнести?", ui.category_pick_kb(pid, db.list_categories()))
+    elif action == "setcat":
+        pid, cid = int(parts[2]), int(parts[3])
+        if db.get_product(pid):
+            db.set_product_category(pid, cid if db.get_category(cid) else None)
+        await state.clear()
+        await show_card(cb, pid)
+    elif action == "sortall":
+        await state.clear()
+        await state.update_data(sort_skip=[])
+        await show_sort_next(cb, state)
+    elif action == "sortset":
+        pid, cid = int(parts[2]), int(parts[3])
+        if db.get_product(pid):
+            db.set_product_category(pid, cid if db.get_category(cid) else None)
+        await show_sort_next(cb, state)
+    elif action == "sortskip":
+        skip = list((await state.get_data()).get("sort_skip") or [])
+        skip.append(int(parts[2]))
+        await state.update_data(sort_skip=skip)
+        await show_sort_next(cb, state)
+    elif action == "secs":
+        await state.clear()
+        await show_sections(cb)
+    elif action == "secadd":
+        await state.clear()
+        await state.set_state(ProductFSM.sec_add)
+        await render(cb, "➕ Новый раздел\n\nНапишите название (например: Печенье):", ui.cancel_kb("pr:secs"))
+    elif action in ("sec", "secup", "secdn", "secren", "secdel", "secdelyes"):
+        cid = int(parts[2])
+        c = db.get_category(cid)
+        if not c:
+            await show_sections(cb)
+            return
+        if action in ("secup", "secdn"):
+            db.move_category(cid, -1 if action == "secup" else 1)
+            await show_sections(cb)
+        elif action == "secren":
+            await state.clear()
+            await state.update_data(cid=cid)
+            await state.set_state(ProductFSM.sec_ren)
+            await render(cb, f"Сейчас: {c['name']}\n\nНапишите новое название:", ui.cancel_kb(f"pr:sec:{cid}"))
+        elif action == "secdel":
+            n = sum(1 for p in db.list_products(False) if p["category_id"] == cid)
+            await render(
+                cb,
+                f"Удалить раздел «{c['name']}»?\nТоваров в нём: {n}. Они останутся, просто без раздела.",
+                ui.confirm_delete_kb(f"pr:secdelyes:{cid}", f"pr:sec:{cid}"),
+            )
+        elif action == "secdelyes":
+            db.delete_category(cid)
+            await show_sections(cb, "Раздел удалён.")
+        else:
+            n = sum(1 for p in db.list_products(False) if p["category_id"] == cid)
+            await state.clear()
+            await render(cb, f"📂 {c['name']}\nТоваров: {n}", ui.category_card_kb(cid))
     elif action in ("grp", "descr"):
         pid = int(parts[2])
         p = db.get_product(pid)
@@ -332,6 +442,31 @@ async def edit_name(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("✅ Название обновлено.")
     await show_card(message, pid)
+
+
+@router.message(ProductFSM.sec_add, ui.TEXT_INPUT)
+async def section_add(message: Message, state: FSMContext) -> None:
+    try:
+        name = _valid_section_name(message.text)
+    except utils.InputError as e:
+        await message.answer("⚠️ " + str(e))
+        return
+    db.add_category(name)
+    await state.clear()
+    await show_sections(message, f"✅ Раздел «{name}» добавлен.")
+
+
+@router.message(ProductFSM.sec_ren, ui.TEXT_INPUT)
+async def section_rename(message: Message, state: FSMContext) -> None:
+    cid = (await state.get_data())["cid"]
+    try:
+        name = _valid_section_name(message.text, skip_id=cid)
+    except utils.InputError as e:
+        await message.answer("⚠️ " + str(e))
+        return
+    db.rename_category(cid, name)
+    await state.clear()
+    await show_sections(message, "✅ Название обновлено.")
 
 
 @router.message(ProductFSM.group, ui.TEXT_INPUT)

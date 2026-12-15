@@ -2,6 +2,7 @@
 import json
 import os
 import secrets
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -42,7 +43,13 @@ CREATE TABLE IF NOT EXISTS products (
     active INTEGER NOT NULL DEFAULT 1, -- 0: скрыт от клиентов
     sort   INTEGER NOT NULL DEFAULT 0,
     promo_group TEXT,                  -- группа для акций-комплектов (например «Новый год»)
-    descr  TEXT                        -- короткое описание вкуса для клиента
+    descr  TEXT,                       -- короткое описание вкуса для клиента
+    category_id INTEGER                -- раздел витрины (categories.id), NULL: без раздела
+);
+CREATE TABLE IF NOT EXISTS categories (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    sort INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -163,7 +170,10 @@ def init() -> None:
             c.execute("ALTER TABLE promos ADD COLUMN qty INTEGER")
         if "price" not in acols:
             c.execute("ALTER TABLE promos ADD COLUMN price INTEGER")
+        if "category_id" not in pcols:
+            c.execute("ALTER TABLE products ADD COLUMN category_id INTEGER")
         _seed_collections(c)
+        _seed_categories(c)
         _invalidate_products()
         # перенос картинки из прошлой версии (там была одна заменяемая картинка прайса)
         old = c.execute("SELECT value FROM settings WHERE key = 'price_photo'").fetchone()
@@ -235,6 +245,53 @@ def _seed_collections(c) -> None:
             (title, text, now_local().strftime("%Y-%m-%d %H:%M:%S"), kind, group, qty, price),
         )
     c.execute("INSERT INTO settings (key, value) VALUES (?, '1')", (_SEED_FLAG,))
+
+
+# Разделы витрины. Создаются один раз; товары раскладываются по явным совпадениям названий,
+# остальные остаются «без раздела» и раскладываются в боте (🛠 Товары и цены → 🧺 Разложить).
+_SEED_CATEGORIES_FLAG = "seed_categories_2026_12"
+_SEED_CATEGORIES = ["Корпусные десерты", "Печёное", "Торты", "Нарезные пирожные", "Наборы"]
+_CAT_EXACT = {
+    "Корпусные десерты": {"малина", "манго", "кофе", "поп корн", "банан", "банан малый",
+                          "шишка", "ёлочка", "мандаринка", "ёлочная игрушка"},
+    "Нарезные пирожные": {"брызги шампанского", "вишня - шоколад", "тирамису", "100% смородина", "птичье молоко"},
+    "Печёное": {"армянская кята", "ореховый рулет", "банан большой"},
+}
+
+
+def guess_category(name: str) -> str | None:
+    n = " ".join((name or "").lower().split())
+    for cat, names in _CAT_EXACT.items():
+        if n in names:
+            return cat
+    if "набор" in n or "бокс" in n:
+        return "Наборы"
+    words = set(re.findall(r"[а-яёa-z0-9]+", n))
+    if "банан" in words:
+        if words & {"большой", "большая", "больш"}:
+            return "Печёное"
+        if words & {"малый", "малая", "маленький", "мини"}:
+            return "Корпусные десерты"
+    if "торт" in n:
+        return "Торты"
+    return None
+
+
+def _seed_categories(c) -> None:
+    if c.execute("SELECT value FROM settings WHERE key = ?", (_SEED_CATEGORIES_FLAG,)).fetchone():
+        return
+    ids = {}
+    for i, name in enumerate(_SEED_CATEGORIES, 1):
+        row = c.execute("SELECT id FROM categories WHERE name = ?", (name,)).fetchone()
+        if row:
+            ids[name] = row["id"]
+        else:
+            ids[name] = c.execute("INSERT INTO categories (name, sort) VALUES (?, ?)", (name, i)).lastrowid
+    for p in c.execute("SELECT id, name FROM products WHERE category_id IS NULL").fetchall():
+        cat = guess_category(p["name"])
+        if cat:
+            c.execute("UPDATE products SET category_id = ? WHERE id = ?", (ids[cat], p["id"]))
+    c.execute("INSERT INTO settings (key, value) VALUES (?, '1')", (_SEED_CATEGORIES_FLAG,))
 
 
 UID_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # без похожих символов: 0/O, 1/I/L
@@ -509,6 +566,81 @@ def set_product_active(product_id: int, active: bool) -> None:
     with _conn() as c:
         c.execute("UPDATE products SET active = ? WHERE id = ?", (1 if active else 0, product_id))
         _invalidate_products()
+
+
+# ---------- разделы витрины ----------
+
+def list_categories():
+    with _conn() as c:
+        return c.execute("SELECT * FROM categories ORDER BY sort, id").fetchall()
+
+
+def get_category(category_id: int):
+    with _conn() as c:
+        return c.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
+
+
+def add_category(name: str) -> int:
+    with _conn() as c:
+        nxt = c.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM categories").fetchone()[0]
+        return c.execute("INSERT INTO categories (name, sort) VALUES (?, ?)", (name, nxt)).lastrowid
+
+
+def rename_category(category_id: int, name: str) -> None:
+    with _conn() as c:
+        c.execute("UPDATE categories SET name = ? WHERE id = ?", (name, category_id))
+
+
+def move_category(category_id: int, delta: int) -> None:
+    """delta -1: выше, +1: ниже. Порядок хранится как 1..N, поэтому сначала нумеруем заново."""
+    with _conn() as c:
+        ids = [r["id"] for r in c.execute("SELECT id FROM categories ORDER BY sort, id")]
+        if category_id not in ids:
+            return
+        i = ids.index(category_id)
+        j = i + delta
+        if 0 <= j < len(ids):
+            ids[i], ids[j] = ids[j], ids[i]
+        for n, cid in enumerate(ids, 1):
+            c.execute("UPDATE categories SET sort = ? WHERE id = ?", (n, cid))
+
+
+def delete_category(category_id: int) -> None:
+    """Товары раздела остаются, просто без раздела."""
+    with _conn() as c:
+        c.execute("UPDATE products SET category_id = NULL WHERE category_id = ?", (category_id,))
+        c.execute("DELETE FROM categories WHERE id = ?", (category_id,))
+        _invalidate_products()
+
+
+def set_product_category(product_id: int, category_id: int | None) -> None:
+    with _conn() as c:
+        c.execute("UPDATE products SET category_id = ? WHERE id = ?", (category_id or None, product_id))
+        _invalidate_products()
+
+
+def uncategorized_products(active_only: bool = False):
+    valid = {c["id"] for c in list_categories()}
+    return [p for p in list_products(active_only) if p["category_id"] not in valid]
+
+
+def client_sections() -> list[tuple[int, str]]:
+    """Разделы для клиента: только непустые (есть показываемые товары), по порядку.
+    Товары без раздела собираются в «Другое» (id 0), но только если разделы вообще используются."""
+    cats = list_categories()
+    valid = {c["id"] for c in cats}
+    active = list_products(True)
+    out = [(c["id"], c["name"]) for c in cats if any(p["category_id"] == c["id"] for p in active)]
+    if out and any(p["category_id"] not in valid for p in active):
+        out.append((0, "Другое"))
+    return out
+
+
+def products_in_section(section_id: int):
+    valid = {c["id"] for c in list_categories()}
+    if section_id == 0:
+        return [p for p in list_products(True) if p["category_id"] not in valid]
+    return [p for p in list_products(True) if p["category_id"] == section_id]
 
 
 def set_product_group(product_id: int, group: str | None) -> None:
