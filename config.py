@@ -40,6 +40,8 @@ TZ = os.getenv("TZ_NAME", "Europe/Moscow")
 
 # Заказ можно оформить не раньше чем через N дней
 MIN_DAYS_AHEAD = int(os.getenv("MIN_DAYS_AHEAD", "2"))
+# Клиент может сам перенести дату выдачи, только если до неё БОЛЬШЕ стольких дней; новая дата не раньше сегодня + столько дней.
+CHANGE_DATE_MIN_DAYS = int(os.getenv("CHANGE_DATE_MIN_DAYS", "5"))
 # Сколько ближайших дат показывать кнопками
 DATE_BUTTON_DAYS = int(os.getenv("DATE_BUTTON_DAYS", "8"))
 

@@ -32,6 +32,12 @@ class OrderFSM(StatesGroup):
     confirm = State()
 
 
+class ChangeDateFSM(StatesGroup):
+    date = State()
+    time = State()
+    confirm = State()
+
+
 class ReceiptFSM(StatesGroup):
     waiting = State()
 
@@ -684,6 +690,210 @@ async def my_cancel(cb: CallbackQuery) -> None:
     await safe_answer(cb, "Заказ отменён")
     await show_my_orders(cb, cb.from_user.id)
     await notify.to_suppliers(cb.bot, f"❌ Клиент отменил заказ №{oid}\n\n" + utils.order_text(db.get_order(oid), True))
+
+
+# ---------- перенос даты и времени выдачи ----------
+# Клиент сам меняет дату и/или время, только если до выдачи больше CHANGE_DATE_MIN_DAYS дней;
+# новая дата не раньше «сегодня + CHANGE_DATE_MIN_DAYS». Можно оставить дату и поменять только время (и наоборот).
+# Перед переносом клиент подтверждает, поставщики получают предупреждение «было / стало».
+
+async def _own_changeable_order(cb: CallbackQuery, oid: int):
+    row = db.get_order(oid)
+    if not row or row["user_id"] != cb.from_user.id:
+        await safe_answer(cb, "Заказ не найден", show_alert=True)
+        return None
+    if not utils.can_change_date(row):
+        await safe_answer(
+            cb,
+            f"Дату и время уже нельзя изменить самостоятельно (до выдачи осталось не больше "
+            f"{config.CHANGE_DATE_MIN_DAYS} дней или статус заказа изменился). Свяжитесь с поставщиком.",
+            show_alert=True,
+        )
+        await show_my_orders(cb, cb.from_user.id)
+        return None
+    return row
+
+
+def _pickup_parts(pickup: str) -> tuple[date, str]:
+    d, t = pickup.split(" ")
+    return date.fromisoformat(d), t
+
+
+@router.callback_query(F.data.startswith("my:date:"))
+async def change_date_start(cb: CallbackQuery, state: FSMContext) -> None:
+    oid = int(cb.data.split(":")[2])
+    row = await _own_changeable_order(cb, oid)
+    if not row:
+        return
+    await safe_answer(cb)
+    await state.clear()
+    await state.update_data(oid=oid)
+    await state.set_state(ChangeDateFSM.date)
+    low = utils.change_date_min()
+    cur_date, _t = _pickup_parts(row["pickup"])
+    await render(
+        cb,
+        f"📅 Изменение даты и времени заказа №{oid}\n"
+        f"Сейчас: {utils.fmt_pickup(row['pickup'])}\n\n"
+        f"Выберите новую дату кнопкой или напишите её (ДД.ММ). Самая ранняя дата: {low:%d.%m.%Y}. "
+        "Чтобы поменять только время, нажмите «Оставить дату».\n"
+        "Поставщик получит уведомление об изменении.",
+        ui.change_date_kb(low, cur_date),
+    )
+
+
+@router.callback_query(F.data == "cd:cancel")
+async def change_date_cancel(cb: CallbackQuery, state: FSMContext) -> None:
+    await safe_answer(cb)
+    await state.clear()
+    await show_my_orders(cb, cb.from_user.id)
+
+
+async def _ask_change_time(target: Message | CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    row = db.get_order(data["oid"])
+    _d, cur_time = _pickup_parts(row["pickup"])
+    new_date = date.fromisoformat(data["new_date"])
+    await state.set_state(ChangeDateFSM.time)
+    await render(
+        target,
+        f"Дата: {new_date:%d.%m.%Y}\n\n🕒 Выберите час получения кнопкой или напишите время (ЧЧ:ММ), "
+        f"например 14:30. Сейчас: {cur_time}.",
+        ui.change_hours_kb(cur_time),
+    )
+
+
+@router.callback_query(ChangeDateFSM.date, F.data.regexp(r"^cd:\d{4}-\d{2}-\d{2}$"))
+async def change_date_pick(cb: CallbackQuery, state: FSMContext) -> None:
+    try:
+        d = date.fromisoformat(cb.data.split(":", 1)[1])
+    except ValueError:
+        await safe_answer(cb)
+        return
+    if d < utils.change_date_min():
+        await safe_answer(cb, "Эта дата недоступна, выберите другую", show_alert=True)
+        return
+    await safe_answer(cb)
+    await state.update_data(new_date=d.isoformat())
+    await _ask_change_time(cb, state)
+
+
+@router.callback_query(ChangeDateFSM.date, F.data == "cd:keep")
+async def change_date_keep(cb: CallbackQuery, state: FSMContext) -> None:
+    row = await _own_changeable_order(cb, (await state.get_data())["oid"])
+    if not row:
+        await state.clear()
+        return
+    await safe_answer(cb)
+    await state.update_data(new_date=_pickup_parts(row["pickup"])[0].isoformat())
+    await _ask_change_time(cb, state)
+
+
+@router.message(ChangeDateFSM.date, ui.TEXT_INPUT)
+async def change_date_type(message: Message, state: FSMContext) -> None:
+    try:
+        d = utils.parse_date(message.text, low=utils.change_date_min())
+    except utils.InputError as e:
+        await _error(message, str(e))
+        return
+    await state.update_data(new_date=d.isoformat())
+    await _ask_change_time(message, state)
+
+
+@router.callback_query(ChangeDateFSM.time, F.data.startswith("cth:"))
+async def change_pick_hour(cb: CallbackQuery, state: FSMContext) -> None:
+    await safe_answer(cb)
+    val = cb.data.split(":", 1)[1]
+    if val == "back":
+        await _ask_change_time(cb, state)
+        return
+    hour = int(val)
+    await render(cb, f"🕒 Выбран час {hour:02d}. Теперь минуты:", ui.change_minutes_kb(hour))
+
+
+@router.callback_query(ChangeDateFSM.time, F.data.startswith("ctm:"))
+async def change_pick_minutes(cb: CallbackQuery, state: FSMContext) -> None:
+    arg = cb.data[4:]
+    if arg == "keep":
+        row = await _own_changeable_order(cb, (await state.get_data())["oid"])
+        if not row:
+            await state.clear()
+            return
+        t = _pickup_parts(row["pickup"])[1]
+    else:
+        try:
+            t = utils.parse_time(arg)
+        except utils.InputError:
+            await safe_answer(cb)
+            return
+    await safe_answer(cb)
+    await _ask_change_confirm(cb, state, t)
+
+
+@router.message(ChangeDateFSM.time, ui.TEXT_INPUT)
+async def change_time_type(message: Message, state: FSMContext) -> None:
+    try:
+        t = utils.parse_time(message.text)
+    except utils.InputError as e:
+        await _error(message, str(e))
+        return
+    await _ask_change_confirm(message, state, t)
+
+
+async def _ask_change_confirm(target: Message | CallbackQuery, state: FSMContext, new_time: str) -> None:
+    data = await state.get_data()
+    row = db.get_order(data["oid"])
+    new_date = date.fromisoformat(data["new_date"])
+    await state.update_data(new_time=new_time)
+    await state.set_state(ChangeDateFSM.confirm)
+    await render(
+        target,
+        f"Перенести заказ №{row['id']}?\n\n"
+        f"Было: {utils.fmt_pickup(row['pickup'])}\n"
+        f"Станет: {new_date:%d.%m.%Y} {new_time}",
+        ui.change_date_confirm_kb(),
+    )
+
+
+@router.callback_query(ChangeDateFSM.confirm, F.data == "cd:ok")
+async def change_date_apply(cb: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    row = await _own_changeable_order(cb, data["oid"])
+    if not row:
+        await state.clear()
+        return
+    new_date = date.fromisoformat(data["new_date"])
+    if new_date < utils.change_date_min():  # дата могла устареть, пока клиент думал
+        await safe_answer(cb, "Эта дата уже недоступна, выберите другую", show_alert=True)
+        await state.set_state(ChangeDateFSM.date)
+        low = utils.change_date_min()
+        await render(cb, f"Выберите новую дату (не раньше {low:%d.%m.%Y}):",
+                     ui.change_date_kb(low, _pickup_parts(row["pickup"])[0]))
+        return
+    old_pickup = row["pickup"]
+    new_pickup = f"{new_date.isoformat()} {data['new_time']}"
+    if new_pickup == old_pickup:
+        await state.clear()
+        await safe_answer(cb, "Дата и время остались прежними, ничего не изменилось", show_alert=True)
+        await show_my_orders(cb, cb.from_user.id)
+        return
+    old_d, old_t = _pickup_parts(old_pickup)
+    what = {(True, False): "ДАТУ", (False, True): "ВРЕМЯ"}.get((new_date != old_d, data["new_time"] != old_t),
+                                                              "ДАТУ И ВРЕМЯ")
+    db.update_order(row["id"], pickup=new_pickup)
+    db.log_order_event(
+        row["id"], cb.from_user.id,
+        f"клиент изменил {what.lower()} выдачи: {utils.fmt_pickup(old_pickup)} → {utils.fmt_pickup(new_pickup)}",
+    )
+    await state.clear()
+    await safe_answer(cb, "Заказ перенесён")
+    await show_my_orders(cb, cb.from_user.id)
+    await notify.to_suppliers(
+        cb.bot,
+        f"⚠️ КЛИЕНТ ИЗМЕНИЛ {what} ВЫДАЧИ по заказу №{row['id']}\n"
+        f"Было: {utils.fmt_pickup(old_pickup)}\n"
+        f"Стало: {utils.fmt_pickup(new_pickup)}\n\n" + utils.order_text(db.get_order(row["id"]), True),
+    )
 
 
 # ---------- мои данные (профиль) ----------
