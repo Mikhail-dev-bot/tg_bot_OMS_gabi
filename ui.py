@@ -125,20 +125,28 @@ def qty_input_kb() -> InlineKeyboardMarkup:
 
 # ---------- дата и время ----------
 
-def date_kb() -> InlineKeyboardMarkup:
+def date_kb(start=None, prefix: str = "date", cancel: str | None = None) -> InlineKeyboardMarkup:
     from datetime import timedelta
 
-    start = utils.min_date()
+    start = start or utils.min_date()
     rows, pair = [], []
     for i in range(config.DATE_BUTTON_DAYS):
         d = start + timedelta(days=i)
-        pair.append(_b(utils.date_label(d), f"date:{d.isoformat()}"))
+        pair.append(_b(utils.date_label(d), f"{prefix}:{d.isoformat()}"))
         if len(pair) == 2:
             rows.append(pair)
             pair = []
     if pair:
         rows.append(pair)
+    if cancel:
+        rows.append([_b("⬅️ Отмена", cancel)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def change_date_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[_b("✅ Перенести", "cd:ok"), _b("⬅️ Отмена", "cd:cancel")]]
+    )
 
 
 def hours_kb() -> InlineKeyboardMarkup:
@@ -225,6 +233,8 @@ def my_orders_kb(rows) -> InlineKeyboardMarkup | None:
     for r in rows:
         if r["status"] in ("new", "confirmed"):
             buttons.append([_b(f"📸 Чек к заказу №{r['id']}", f"rcpt:{r['id']}")])
+        if utils.can_change_date(r):
+            buttons.append([_b(f"📅 Изменить дату заказа №{r['id']}", f"my:date:{r['id']}")])
         if r["status"] == "new":
             buttons.append([_b(f"❌ Отменить заказ №{r['id']}", f"my:cancel:{r['id']}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
