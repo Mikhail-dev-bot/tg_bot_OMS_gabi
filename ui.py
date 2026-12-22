@@ -149,10 +149,10 @@ def change_date_confirm_kb() -> InlineKeyboardMarkup:
     )
 
 
-def hours_kb() -> InlineKeyboardMarkup:
+def hours_kb(prefix: str = "th") -> InlineKeyboardMarkup:
     rows, row = [], []
     for h in range(config.TIME_FROM, config.TIME_TO + 1):
-        row.append(_b(f"{h:02d}:00", f"th:{h}"))
+        row.append(_b(f"{h:02d}:00", f"{prefix}:{h}"))
         if len(row) == 4:
             rows.append(row)
             row = []
@@ -161,13 +161,34 @@ def hours_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def minutes_kb(hour: int) -> InlineKeyboardMarkup:
+def minutes_kb(hour: int, hours_prefix: str = "th", minutes_prefix: str = "tm") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [_b(f"{hour:02d}:{m:02d}", f"tm:{hour:02d}:{m:02d}") for m in (0, 15, 30, 45)],
-            [_b("⬅️ Другой час", "th:back")],
+            [_b(f"{hour:02d}:{m:02d}", f"{minutes_prefix}:{hour:02d}:{m:02d}") for m in (0, 15, 30, 45)],
+            [_b("⬅️ Другой час", f"{hours_prefix}:back")],
         ]
     )
+
+
+def change_date_kb(start, current_date) -> InlineKeyboardMarkup:
+    """Новая дата кнопкой; первой строкой можно оставить текущую дату и поменять только время."""
+    kb = date_kb(start, "cd", "cd:cancel")
+    keep = [_b(f"📅 Оставить {current_date:%d.%m.%Y}", "cd:keep")]
+    return InlineKeyboardMarkup(inline_keyboard=[keep] + kb.inline_keyboard)
+
+
+def change_hours_kb(current_time: str) -> InlineKeyboardMarkup:
+    kb = hours_kb("cth")
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[_b(f"🕒 Оставить {current_time}", "ctm:keep")]]
+        + kb.inline_keyboard
+        + [[_b("⬅️ Отмена", "cd:cancel")]]
+    )
+
+
+def change_minutes_kb(hour: int) -> InlineKeyboardMarkup:
+    kb = minutes_kb(hour, "cth", "ctm")
+    return InlineKeyboardMarkup(inline_keyboard=kb.inline_keyboard + [[_b("⬅️ Отмена", "cd:cancel")]])
 
 
 # ---------- подтверждение ----------
@@ -234,7 +255,7 @@ def my_orders_kb(rows) -> InlineKeyboardMarkup | None:
         if r["status"] in ("new", "confirmed"):
             buttons.append([_b(f"📸 Чек к заказу №{r['id']}", f"rcpt:{r['id']}")])
         if utils.can_change_date(r):
-            buttons.append([_b(f"📅 Изменить дату заказа №{r['id']}", f"my:date:{r['id']}")])
+            buttons.append([_b(f"📅 Изменить дату/время заказа №{r['id']}", f"my:date:{r['id']}")])
         if r["status"] == "new":
             buttons.append([_b(f"❌ Отменить заказ №{r['id']}", f"my:cancel:{r['id']}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
