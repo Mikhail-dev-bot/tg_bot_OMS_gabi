@@ -189,6 +189,14 @@ def init() -> None:
 # Коллекции декабря 2026 (новогодняя и пирожные). Добавляются один раз при первом запуске новой версии,
 # дальше всё правится в боте. Если товар с таким названием уже есть, ему только проставляются группа и описание.
 _SEED_FLAG = "seed_collections_2026_12"
+# Варианты названий, под которыми товар мог быть добавлен вручную (без «ё», с «Корпусная»): такой товар
+# не дублируется, ему только проставляется группа.
+_SEED_ALIASES = {
+    "Шишка": {"шишка", "корпусная шишка"},
+    "Ёлочка": {"елочка", "корпусная елочка"},
+    "Мандаринка": {"мандаринка", "мандарин", "корпусная мандаринка", "корпусный мандарин"},
+    "Ёлочная игрушка": {"елочная игрушка", "корпусная елочная игрушка"},
+}
 _SEED_PRODUCTS = [
     # (название, текст кнопки, цена, группа, описание)
     ("Шишка", "🤎 Шишка", 400, "Новый год", None),
@@ -220,11 +228,18 @@ _SEED_PROMOS = [
 ]
 
 
+def _norm(name: str) -> str:
+    """Название для сравнения: регистр, «ё» как «е», лишние пробелы."""
+    return " ".join((name or "").lower().replace("ё", "е").split())
+
+
 def _seed_collections(c) -> None:
     if c.execute("SELECT value FROM settings WHERE key = ?", (_SEED_FLAG,)).fetchone():
         return
+    existing = c.execute("SELECT id, name, promo_group, descr FROM products").fetchall()
     for name, btn, price, group, descr in _SEED_PRODUCTS:
-        row = c.execute("SELECT id, promo_group, descr FROM products WHERE name = ?", (name,)).fetchone()
+        names = {_norm(name)} | _SEED_ALIASES.get(name, set())
+        row = next((r for r in existing if _norm(r["name"]) in names), None)
         if row:
             if not row["promo_group"]:
                 c.execute("UPDATE products SET promo_group = ? WHERE id = ?", (group, row["id"]))
@@ -252,26 +267,32 @@ def _seed_collections(c) -> None:
 _SEED_CATEGORIES_FLAG = "seed_categories_2026_12"
 _SEED_CATEGORIES = ["Корпусные десерты", "Печёное", "Торты", "Нарезные пирожные", "Наборы"]
 _CAT_EXACT = {
-    "Корпусные десерты": {"малина", "манго", "кофе", "поп корн", "банан", "банан малый",
-                          "шишка", "ёлочка", "мандаринка", "ёлочная игрушка"},
+    "Корпусные десерты": {"малина", "манго", "кофе", "поп корн", "попкорн", "фисташка", "банан", "банан малый",
+                          "шишка", "елочка", "мандаринка", "мандарин", "елочная игрушка"},
     "Нарезные пирожные": {"брызги шампанского", "вишня - шоколад", "тирамису", "100% смородина", "птичье молоко"},
     "Печёное": {"армянская кята", "ореховый рулет", "банан большой"},
 }
 
 
 def guess_category(name: str) -> str | None:
-    n = " ".join((name or "").lower().split())
+    n = _norm(name)
     for cat, names in _CAT_EXACT.items():
         if n in names:
             return cat
     if "набор" in n or "бокс" in n:
         return "Наборы"
-    words = set(re.findall(r"[а-яёa-z0-9]+", n))
-    if "банан" in words:
+    words = set(re.findall(r"[а-яa-z0-9]+", n))
+    if "банан" in words and "печенье" not in words:
         if words & {"большой", "большая", "больш"}:
             return "Печёное"
         if words & {"малый", "малая", "маленький", "мини"}:
             return "Корпусные десерты"
+    if "печенье" in words:
+        return "Печёное"
+    if "корпусная" in words or "корпусный" in words:
+        return "Корпусные десерты"
+    if words & {"кусочек", "кусок", "кусочки"}:
+        return "Нарезные пирожные"
     if "торт" in n:
         return "Торты"
     return None
