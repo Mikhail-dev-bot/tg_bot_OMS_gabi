@@ -132,7 +132,23 @@ def date_label(d: date) -> str:
     return f"{d:%d.%m} ({WEEKDAYS[d.weekday()]})"
 
 
-def parse_date(text: str) -> date:
+def change_date_min() -> date:
+    """Самая ранняя дата, на которую клиент может перенести выдачу: сегодня + CHANGE_DATE_MIN_DAYS."""
+    return db.now_local().date() + timedelta(days=config.CHANGE_DATE_MIN_DAYS)
+
+
+def can_change_date(row) -> bool:
+    """Клиент может сам изменить дату выдачи: заказ новый или подтверждён, и до выдачи больше N дней."""
+    if row is None or row["status"] not in ("new", "confirmed"):
+        return False
+    try:
+        pickup = datetime.strptime(row["pickup"], "%Y-%m-%d %H:%M").date()
+    except ValueError:
+        return False
+    return (pickup - db.now_local().date()).days > config.CHANGE_DATE_MIN_DAYS
+
+
+def parse_date(text: str, low: date | None = None) -> date:
     m = re.fullmatch(r"\s*(\d{1,2})[./\-](\d{1,2})(?:[./\-](\d{2}|\d{4}))?\s*", text or "")
     if not m:
         raise InputError("Не понял дату. Напишите в формате ДД.ММ или ДД.ММ.ГГГГ, например 25.11")
@@ -149,6 +165,10 @@ def parse_date(text: str) -> date:
                 d = date(today.year + 1, month, day)
     except ValueError:
         raise InputError("Такой даты не существует. Проверьте и напишите ещё раз.")
+    if low is not None:
+        if d < low:
+            raise InputError(f"Новую дату можно выбрать не раньше {low:%d.%m.%Y}.")
+        return d
     low = min_date()
     if d < low:
         raise InputError(
